@@ -8,20 +8,23 @@ if [ "$#" -gt 1 ]; then
     exit 2
 fi
 
-preset=${1:-release}
-case "$preset" in
+configuration=${1:-release}
+case "$configuration" in
     clean)
-        cmake -E rm -rf build
+        cargo clean
         exit 0
         ;;
     release|debug)
         ;;
     *)
-        printf 'Unknown build preset: %s\n' "$preset" >&2
+        printf 'Unknown build configuration: %s\n' "$configuration" >&2
         printf 'Usage: %s [release|debug|clean]\n' "$0" >&2
         exit 2
         ;;
 esac
 
-cmake --preset "$preset"
-cmake --build --preset "$preset"
+if [ "$configuration" = release ]; then
+    cargo build --release
+else
+    cargo build
+fi

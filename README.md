@@ -1,13 +1,15 @@
 # Btrfs Everything
 
-A read-only Linux filesystem indexer that scans Btrfs metadata and can stream
-filesystem changes with `fanotify`.
+A read-only Rust/Linux filesystem indexer that scans Btrfs metadata and can
+stream filesystem changes with `fanotify`. The source is split into focused
+modules for CLI parsing, Btrfs metadata, path reconstruction, and event
+watching.
 
 ## Requirements
 
 - Linux with Btrfs and fanotify support
-- CMake 3.21 or newer
-- A C11 compiler
+- Rust and Cargo
+- No third-party Rust crates; Linux APIs are called through a small internal FFI
 - Sufficient privileges for Btrfs tree-search ioctls; on this system, scanning
   required running with elevated privileges
 - For `--watch`, permission to open fanotify file handles (typically
@@ -21,12 +23,24 @@ uses Btrfs search/look-up ioctls and notification-only fanotify events.
 ```sh
 ./build.sh                 # Release (default)
 ./build.sh release
-./build.sh debug           # AddressSanitizer and UndefinedBehaviorSanitizer
-./build.sh clean           # Remove generated build directories
+./build.sh debug
+./build.sh clean           # Remove Cargo build artifacts
 ```
 
-The executable is written to `build/release/btrfs-everything` or
-`build/debug/btrfs-everything`.
+The executable is written to `target/release/btrfs-everything` or
+`target/debug/btrfs-everything`.
+
+## Source layout
+
+- `src/main.rs` coordinates scanning, indexing, output, and watch mode.
+- `src/cli.rs` parses command-line options.
+- `src/btrfs.rs` contains Btrfs ioctl structures, subvolume discovery, and
+  metadata parsing.
+- `src/index.rs` reconstructs paths and provides in-memory query/index
+  operations.
+- `src/watcher.rs` handles fanotify setup and event processing.
+- `src/linux.rs` isolates Linux ABI declarations and constants.
+- `src/signals.rs` provides graceful SIGINT/SIGTERM handling.
 
 ## Usage
 
@@ -37,10 +51,10 @@ btrfs-everything <Btrfs-mount-point> [search-substring] [--watch] [--include-sna
 Examples:
 
 ```sh
-sudo ./build/release/btrfs-everything /mnt/btrfs
-sudo ./build/release/btrfs-everything /mnt/btrfs documents
-sudo ./build/release/btrfs-everything /mnt/btrfs documents --watch
-sudo ./build/release/btrfs-everything /mnt/btrfs --include-snapshots
+sudo ./target/release/btrfs-everything /mnt/btrfs
+sudo ./target/release/btrfs-everything /mnt/btrfs documents
+sudo ./target/release/btrfs-everything /mnt/btrfs documents --watch
+sudo ./target/release/btrfs-everything /mnt/btrfs --include-snapshots
 ```
 
 - Without a search term, prints the first 25 indexed full paths.
