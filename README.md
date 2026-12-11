@@ -1,22 +1,19 @@
 # Btrfs Everything
 
-A read-only Rust/Linux filesystem indexer that scans Btrfs metadata and can
-stream filesystem changes with `fanotify`. The source is split into focused
-modules for CLI parsing, Btrfs metadata, path reconstruction, and event
-watching.
+A read-only Rust/Linux filesystem indexer that scans Btrfs metadata. The source
+is split into focused modules for CLI parsing, Btrfs metadata, mount discovery,
+and path reconstruction.
 
 ## Requirements
 
-- Linux with Btrfs and fanotify support
+- Linux with Btrfs support
 - Rust and Cargo
 - No third-party Rust crates; Linux APIs are called through a small internal FFI
 - Sufficient privileges for Btrfs tree-search ioctls; on this system, scanning
   required running with elevated privileges
-- For `--watch`, permission to open fanotify file handles (typically
-  `CAP_DAC_READ_SEARCH`)
 
 The program does not write to the filesystem. It opens the mount read-only and
-uses Btrfs search/look-up ioctls and notification-only fanotify events.
+uses Btrfs search and look-up ioctls.
 
 ## Build
 
@@ -32,42 +29,45 @@ The executable is written to `target/release/btrfs-everything` or
 
 ## Source layout
 
-- `src/main.rs` coordinates scanning, indexing, output, and watch mode.
+- `src/main.rs` coordinates mount discovery, scanning, indexing, and output.
 - `src/cli.rs` parses command-line options.
 - `src/btrfs.rs` contains Btrfs ioctl structures, subvolume discovery, and
   metadata parsing.
 - `src/index.rs` reconstructs paths and provides in-memory query/index
   operations.
-- `src/watcher.rs` handles fanotify setup and event processing.
+- `src/mounts.rs` discovers mounted Btrfs paths from the current mount namespace.
 - `src/linux.rs` isolates Linux ABI declarations and constants.
-- `src/signals.rs` provides graceful SIGINT/SIGTERM handling.
+- `src/signals.rs` provides graceful SIGINT/SIGTERM handling during scans.
 
 ## Usage
 
 ```text
-btrfs-everything <Btrfs-mount-point> [search-substring] [--watch] [--include-snapshots]
+btrfs-everything --list-mounts
+btrfs-everything <search-root> [search-substring] [--include-snapshots]
 ```
 
 Examples:
 
 ```sh
-sudo ./target/release/btrfs-everything /mnt/btrfs
-sudo ./target/release/btrfs-everything /mnt/btrfs documents
-sudo ./target/release/btrfs-everything /mnt/btrfs documents --watch
-sudo ./target/release/btrfs-everything /mnt/btrfs --include-snapshots
+./target/release/btrfs-everything --list-mounts
+sudo ./target/release/btrfs-everything /
+sudo ./target/release/btrfs-everything /home documents
+sudo ./target/release/btrfs-everything /home --include-snapshots
 ```
 
+- `--list-mounts` lists Btrfs mount paths visible in the process's current
+  mount namespace, one path per line. A GUI can invoke this mode to discover
+  candidate scan roots without elevated privileges.
+- A search root can be any existing directory. The program selects valid
+  Btrfs mount points equal to or below it, reports the selected mount points
+  to standard error before scanning, and searches each one. It exits with an
+  error if none are available. Parent mounts above the selected search root
+  are not scanned.
 - Without a search term, prints the first 25 indexed full paths.
 - A search term matches a case-insensitive substring of the full path.
 - Read-only subvolumes are skipped by default. Pass `--include-snapshots` to
   include them.
-- `--watch` prints filesystem changes after the initial scan. Stop it with
-  Ctrl-C or SIGTERM.
 
 Discovery, metadata-scan, path-reconstruction timings, and entry counts are
-written to standard error; paths and live events are written to standard
-output.
-
-The watcher uses `open_by_handle_at` to resolve parent directory handles.
-Depending on system policy, watching may need elevated privileges even when
-the initial scan succeeds.
+written to standard error; paths are written to standard output. Stop an
+in-progress scan with Ctrl-C or SIGTERM.
