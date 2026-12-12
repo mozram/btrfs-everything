@@ -1,1 +1,21 @@
-build/
+/target/
+__pycache__/
+*.pyc
+
+# Local SQLite indexes and sidecar files
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# In-tree CMake build output
+/build/
+/plugins/krunner/build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Cargo.lock

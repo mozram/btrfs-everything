@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "cmakeMinimumRequired": {
     "major": 3,
     "minor": 21,
@@ -7,19 +7,9 @@
   },
   "configurePresets": [
     {
-      "name": "default",
-      "displayName": "Default (Release)",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/build/default",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG"
-      }
-    },
-    {
       "name": "release",
       "displayName": "Release",
-      "generator": "Unix Makefiles",
+      "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
@@ -28,8 +18,8 @@
     },
     {
       "name": "debug",
-      "displayName": "Debug (Address/Undefined sanitizers)",
-      "generator": "Unix Makefiles",
+      "displayName": "Debug with sanitizers",
+      "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
@@ -39,10 +29,6 @@
     }
   ],
   "buildPresets": [
-    {
-      "name": "default",
-      "configurePreset": "default"
-    },
     {
       "name": "release",
       "configurePreset": "release"

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.cari.KRunner
+Exec="@CARI_KRUNNER_EXEC@"
