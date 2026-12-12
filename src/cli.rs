@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum Command {
+    Help(OsString),
+    Version,
     ListBtrfsMounts,
     Search(SearchOptions),
     Watch(WatchOptions),
@@ -29,8 +31,27 @@ pub fn parse_args<I>(args: I) -> io::Result<Command>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut args = args.into_iter();
-    let program = args.next().unwrap_or_else(|| OsString::from("cari"));
+    let args: Vec<OsString> = args.into_iter().collect();
+    let program = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| OsString::from("cari"));
+    if args
+        .iter()
+        .skip(1)
+        .any(|argument| argument == "--help" || argument == "-h")
+    {
+        return Ok(Command::Help(program));
+    }
+    if args
+        .iter()
+        .skip(1)
+        .any(|argument| argument == "--version" || argument == "-V")
+    {
+        return Ok(Command::Version);
+    }
+
+    let mut args = args.into_iter().skip(1);
     let first_argument = args.next().ok_or_else(|| usage_error(&program))?;
     if first_argument == "--list-mounts" {
         if args.next().is_some() {
@@ -53,13 +74,13 @@ where
                 Some("--verbose") => verbose = true,
                 Some("--config") => {
                     if config_file.is_some() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
+                        return Err(invalid_argument_error(
+                            &program,
                             "watch accepts only one --config file",
                         ));
                     }
                     config_file = Some(args.next().map(PathBuf::from).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "--config requires a file path")
+                        invalid_argument_error(&program, "--config requires a file path")
                     })?);
                 }
                 Some(value) if value.starts_with('-') => {
@@ -90,6 +111,16 @@ where
             include_snapshots,
             verbose,
         }));
+    }
+
+    if let Some(option) = first_argument
+        .to_str()
+        .filter(|value| value.starts_with('-'))
+    {
+        return Err(invalid_argument_error(
+            &program,
+            &format!("unknown option: {option}"),
+        ));
     }
 
     let search_root = PathBuf::from(first_argument);
@@ -133,12 +164,14 @@ where
 
 pub fn usage(program: &OsString) -> String {
     format!(
-        "Usage:\n  {} --list-mounts\n  {} <search-root> \
+        "Usage:\n  {} --help, -h\n  {} --version, -V\n  {} --list-mounts\n  {} <search-root> \
          [search-substring] [--include-snapshots] [--verbose]\n  {} watch \
          [<search-root>] [--config <file>] [--include-snapshots] [--verbose]\n\
          Searches or watches Btrfs mounts at or below the search root. Btrfs \
          operations may require elevated privileges. --verbose prints scan \
          and watcher diagnostics.",
+        program.to_string_lossy(),
+        program.to_string_lossy(),
         program.to_string_lossy(),
         program.to_string_lossy(),
         program.to_string_lossy()
@@ -147,6 +180,13 @@ pub fn usage(program: &OsString) -> String {
 
 fn usage_error(program: &OsString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, usage(program))
+}
+
+fn invalid_argument_error(program: &OsString, message: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{message}\n{}", usage(program)),
+    )
 }
 
 #[cfg(test)]
@@ -205,5 +245,30 @@ mod tests {
             Command::Search(options) => assert!(options.verbose),
             _ => panic!("expected search command"),
         }
+    }
+
+    #[test]
+    fn help_and_version_are_global_flags() {
+        let args = ["app", "watch", "--help"].into_iter().map(OsString::from);
+        assert!(matches!(parse_args(args).unwrap(), Command::Help(_)));
+
+        let args = ["app", "--version"].into_iter().map(OsString::from);
+        assert!(matches!(parse_args(args).unwrap(), Command::Version));
+    }
+
+    #[test]
+    fn malformed_watch_options_include_help() {
+        let args = ["app", "watch", "--config"].into_iter().map(OsString::from);
+        let error = parse_args(args).unwrap_err();
+        assert!(error.to_string().contains("--config requires a file path"));
+        assert!(error.to_string().contains("Usage:"));
+    }
+
+    #[test]
+    fn unknown_leading_option_includes_help() {
+        let args = ["app", "--unknown"].into_iter().map(OsString::from);
+        let error = parse_args(args).unwrap_err();
+        assert!(error.to_string().contains("unknown option: --unknown"));
+        assert!(error.to_string().contains("Usage:"));
     }
 }

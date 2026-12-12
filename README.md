@@ -30,14 +30,41 @@ KRunner queries through a local Unix domain socket.
 ./build.sh release
 ./build.sh debug
 ./build.sh clean           # Remove Cargo build artifacts
-./build.sh install         # Build release and install /usr/local/bin/cari
-./build.sh uninstall       # Remove /usr/local/bin/cari
+./build.sh install         # Install binary, initial config, and disabled unit
+./build.sh uninstall       # Stop/remove unit and remove binary
 ```
 
 The executable is written to `target/release/cari` or `target/debug/cari`.
 Installation is system-wide at `/usr/local/bin/cari`; the script uses `sudo`
-only to install or remove the binary. Run it as a regular user so Cargo does
-not create root-owned build artifacts.
+for system file operations. Run it as a regular user so Cargo does not create
+root-owned build artifacts.
+
+## Run the watcher with systemd
+
+The [system unit](./systemd/cari-watch.service) runs `cari watch` as root so it
+can access Btrfs metadata and fanotify. `./build.sh install` creates
+`/etc/cari/watch.conf` from the example if it does not already exist. Review
+its watch root and ignore paths before enabling:
+
+```sh
+./build.sh install
+sudoedit /etc/cari/watch.conf
+```
+
+Installation preserves an existing config and reloads systemd. The unit is
+**not enabled or started** by installation. Enable it explicitly when ready:
+
+```sh
+sudo systemctl enable --now cari-watch.service
+```
+
+The unit creates `/run/cari` and serves `/run/cari/search.sock`. Check logs
+with `journalctl -u cari-watch.service -f`; stop or disable it with
+`sudo systemctl stop cari-watch.service` or
+`sudo systemctl disable --now cari-watch.service`. `./build.sh uninstall`
+stops/disables and removes the unit, removes the binary, then reloads systemd.
+It preserves `/etc/cari/watch.conf`. Watch JSONL events and verbose
+diagnostics are available through `journalctl -u cari-watch.service`.
 
 ## Source layout
 
@@ -57,6 +84,8 @@ not create root-owned build artifacts.
 ## Usage
 
 ```text
+cari --help
+cari --version
 cari --list-mounts
 cari <search-root> [search-substring] [--include-snapshots] [--verbose]
 cari watch [<search-root>] [--config <file>] [--include-snapshots] [--verbose]

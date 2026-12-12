@@ -1,0 +1,31 @@
+[Unit]
+Description=Cari Btrfs path cache and search socket
+Documentation=file:///usr/share/doc/cari/README.md
+After=local-fs.target
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=CARI_SOCKET=/run/cari/search.sock
+RuntimeDirectory=cari
+RuntimeDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/local/bin/cari watch --config /etc/cari/watch.conf --verbose
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/cari
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -42,6 +42,14 @@ fn main() {
 
 fn run() -> io::Result<()> {
     match cli::parse_args(std::env::args_os())? {
+        cli::Command::Help(program) => {
+            println!("{}", cli::usage(&program));
+            Ok(())
+        }
+        cli::Command::Version => {
+            println!("cari {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         cli::Command::ListBtrfsMounts => {
             for mount_point in mounts::list_btrfs_mounts()? {
                 println!("{}", mount_point.display());
