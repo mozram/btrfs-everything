@@ -7,6 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
+use crate::config::IgnoreRules;
+
 const ROOT_INODE: u64 = 256;
 const INITIAL_TABLE_SIZE: usize = 16;
 const MAX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
@@ -168,7 +170,7 @@ impl RamIndex {
         Ok(index)
     }
 
-    pub fn retain_search_root(&mut self, ignored_paths: &[PathBuf]) -> io::Result<()> {
+    pub fn retain_search_root(&mut self, ignored_paths: &IgnoreRules) -> io::Result<()> {
         let mut keep = Vec::new();
         keep.try_reserve_exact(self.entries.len())
             .map_err(allocation_error)?;
@@ -234,10 +236,7 @@ impl RamIndex {
                 continue;
             }
             if let Some(path) = self.path_for_entry(index)? {
-                if ignored_paths
-                    .iter()
-                    .any(|ignored| path.starts_with(ignored))
-                {
+                if ignored_paths.is_ignored(&path) {
                     *should_keep = false;
                 }
             }
@@ -285,9 +284,18 @@ impl RamIndex {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        let Some((tree_id, parent_inode, name)) = self.path_parent(path) else {
+        let Some(name) = path.file_name().map(OsStrExt::as_bytes) else {
             return Ok(true);
         };
+        let Some(parent_path) = path.parent() else {
+            return Ok(true);
+        };
+        let Some((tree_id, parent_inode)) = self.ensure_path_inode(parent_path)? else {
+            return Ok(true);
+        };
+        if self.tree_for_path(path) != Some(tree_id) {
+            return Ok(true);
+        }
         let inode = metadata.ino();
         if let Some(index) = self.find_inode(tree_id, inode) {
             let entry = self.entries[index];
@@ -316,20 +324,39 @@ impl RamIndex {
     }
 
     pub fn rename_path(&mut self, old_path: &Path, new_path: &Path) -> io::Result<bool> {
-        let Some(old_index) = self.find_path_entry(old_path) else {
-            return Ok(true);
-        };
-        let Some((new_tree, new_parent_inode, new_name)) = self.path_parent(new_path) else {
-            return Ok(true);
-        };
         let metadata = match std::fs::symlink_metadata(new_path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(old_index) = self.find_path_entry(old_path) {
+                    self.delete_subtree(old_index)?;
+                    self.compact_if_needed()?;
+                }
+                return Ok(false);
+            }
             Err(error) => return Err(error),
+        };
+        let Some(old_index) = self.find_path_entry(old_path) else {
+            return Ok(metadata.is_dir() || self.upsert_path(new_path)?);
+        };
+        let Some(new_name) = new_path.file_name().map(OsStrExt::as_bytes) else {
+            return Ok(true);
+        };
+        let Some(new_parent_path) = new_path.parent() else {
+            return Ok(true);
+        };
+        let Some((new_tree, new_parent_inode)) = self.ensure_path_inode(new_parent_path)? else {
+            return Ok(true);
         };
         let old_entry = self.entries[old_index];
         if new_tree != old_entry.subvol_id || metadata.ino() != old_entry.inode {
-            return Ok(true);
+            self.delete_subtree(old_index)?;
+            if metadata.is_dir() {
+                self.compact_if_needed()?;
+                return Ok(true);
+            }
+            let resync_required = self.upsert_path(new_path)?;
+            self.compact_if_needed()?;
+            return Ok(resync_required);
         }
         if let Some(replaced) = self.find_child(new_tree, new_parent_inode, new_name) {
             if replaced != old_index {
@@ -339,6 +366,43 @@ impl RamIndex {
         self.relocate_entry(old_index, new_parent_inode, new_name)?;
         self.compact_if_needed()?;
         Ok(false)
+    }
+
+    fn ensure_path_inode(&mut self, path: &Path) -> io::Result<Option<(u64, u64)>> {
+        let Some((tree_id, prefix)) = self.prefix_for_path(path) else {
+            return Ok(None);
+        };
+        let prefix = prefix.to_path_buf();
+        let Ok(relative) = path.strip_prefix(&prefix) else {
+            return Ok(None);
+        };
+        let mut parent_inode = ROOT_INODE;
+        let mut current_path = prefix;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                if matches!(component, Component::ParentDir) {
+                    return Ok(None);
+                }
+                continue;
+            };
+            if let Some(index) = self.find_child(tree_id, parent_inode, name.as_bytes()) {
+                parent_inode = self.entries[index].inode;
+                current_path.push(name);
+                continue;
+            }
+
+            current_path.push(name);
+            let metadata = match std::fs::symlink_metadata(&current_path) {
+                Ok(metadata) if metadata.is_dir() => metadata,
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let index =
+                self.insert_record(tree_id, metadata.ino(), parent_inode, name.as_bytes(), true)?;
+            parent_inode = self.entries[index].inode;
+        }
+        Ok(Some((tree_id, parent_inode)))
     }
 
     pub fn search_paths<F>(
@@ -1173,6 +1237,7 @@ fn memory_limit_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::IgnoreRules;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1240,7 +1305,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        index.retain_search_root(&[]).unwrap();
+        index.retain_search_root(&IgnoreRules::default()).unwrap();
         index.discard_directory_flags();
         index
     }
@@ -1248,7 +1313,7 @@ mod tests {
     #[test]
     fn cache_reconstructs_only_paths_under_the_watch_root() {
         let mut index = sample_index();
-        index.retain_search_root(&[]).unwrap();
+        index.retain_search_root(&IgnoreRules::default()).unwrap();
         let results = index.search_paths("TRAVEL.mp4", 25, |_| true).unwrap();
         assert_eq!(
             results,
@@ -1263,9 +1328,12 @@ mod tests {
     #[test]
     fn ignored_paths_are_excluded_from_the_ram_cache() {
         let mut index = sample_index();
-        index
-            .retain_search_root(&[PathBuf::from("/home/alice/Documents/videos")])
-            .unwrap();
+        let ignored = crate::config::resolve_ignore_paths(
+            Path::new("/home/alice/Documents"),
+            &[PathBuf::from("videos")],
+        )
+        .unwrap();
+        index.retain_search_root(&ignored).unwrap();
         assert!(index
             .search_paths("travel", 25, |_| true)
             .unwrap()
@@ -1276,7 +1344,7 @@ mod tests {
     #[test]
     fn deleting_a_directory_tombstones_its_descendants() {
         let mut index = sample_index();
-        index.retain_search_root(&[]).unwrap();
+        index.retain_search_root(&IgnoreRules::default()).unwrap();
         assert!(!index
             .delete_path(Path::new("/home/alice/Documents/videos"))
             .unwrap());
@@ -1318,6 +1386,58 @@ mod tests {
         drop(index);
         fs::remove_file(existing).unwrap();
         fs::remove_file(renamed).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn upsert_recovers_new_parent_directories_without_a_full_resync() {
+        let root = temporary_directory();
+        fs::create_dir(&root).unwrap();
+        let seed = root.join("seed.txt");
+        fs::write(&seed, b"seed").unwrap();
+        let mut index = index_for_existing_file(&root, &seed);
+
+        let nested = root.join("new").join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let created = nested.join("document.pdf");
+        fs::write(&created, b"pdf").unwrap();
+
+        assert!(!index.upsert_path(&created).unwrap());
+        assert_eq!(
+            index.search_paths("document.pdf", 25, |_| true).unwrap(),
+            vec![created.to_string_lossy().into_owned()]
+        );
+
+        drop(index);
+        fs::remove_file(created).unwrap();
+        fs::remove_dir(nested).unwrap();
+        fs::remove_dir(root.join("new")).unwrap();
+        fs::remove_file(seed).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn rename_with_uncached_old_file_updates_without_a_full_resync() {
+        let root = temporary_directory();
+        fs::create_dir(&root).unwrap();
+        let seed = root.join("seed.txt");
+        fs::write(&seed, b"seed").unwrap();
+        let mut index = index_for_existing_file(&root, &seed);
+
+        let old_path = root.join("temporary.tmp");
+        let new_path = root.join("final.txt");
+        fs::write(&old_path, b"temporary").unwrap();
+        fs::rename(&old_path, &new_path).unwrap();
+
+        assert!(!index.rename_path(&old_path, &new_path).unwrap());
+        assert_eq!(
+            index.search_paths("final.txt", 25, |_| true).unwrap(),
+            vec![new_path.to_string_lossy().into_owned()]
+        );
+
+        drop(index);
+        fs::remove_file(new_path).unwrap();
+        fs::remove_file(seed).unwrap();
         fs::remove_dir(root).unwrap();
     }
 

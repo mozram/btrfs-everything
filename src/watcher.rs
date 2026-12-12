@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use crate::config::IgnoreRules;
 use crate::linux::{
     close, fanotify_init, fanotify_mark, open_by_handle_at, poll, read, FanotifyEventInfoHeader,
     FanotifyEventMetadata, FileHandle, PollFd, EAGAIN, EINTR, FANOTIFY_METADATA_VERSION,
@@ -153,40 +154,36 @@ impl WatchSession {
                         .unwrap_or_else(|| "no usable anchor".to_owned())
                 );
             }
-            let mut mount_group = None;
-            if !selected_mounts.is_empty() {
-                match try_mount_group(fsid, &selected_mounts) {
-                    Ok(group) => mount_group = Some(group),
-                    Err(error) => {
+            let filesystem_error = last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no usable filesystem-mark anchor".to_owned());
+            for anchor in selected_mounts {
+                let mount_anchors = [anchor];
+                match try_mount_group(fsid, &mount_anchors) {
+                    Ok(group) => groups.push(group),
+                    Err(mount_error) => {
                         if verbose {
                             eprintln!(
-                                "Filesystem and mount marks unavailable for {} ({error}); \
+                                "Mount mark unavailable for {} ({mount_error}); \
                                  falling back to directory marks",
-                                selected_mounts[0].path.display()
+                                anchor.path.display()
                             );
                         }
+                        match try_directory_group(fsid, &mount_anchors, verbose) {
+                            Ok(group) => groups.push(group),
+                            Err(directory_error) => {
+                                return Err(io::Error::new(
+                                    directory_error.kind(),
+                                    format!(
+                                        "fanotify could not monitor Btrfs mount {}: \
+                                         directory-mark fallback failed ({directory_error}); \
+                                         mount mark: {mount_error}; filesystem mark: {filesystem_error}",
+                                        anchor.path.display()
+                                    ),
+                                ));
+                            }
+                        }
                     }
-                }
-            }
-            if let Some(group) = mount_group {
-                groups.push(group);
-                continue;
-            }
-
-            match try_directory_group(fsid, &selected_mounts, verbose) {
-                Ok(group) => groups.push(group),
-                Err(error) => {
-                    let cause = last_error
-                        .map(|error| error.to_string())
-                        .unwrap_or_else(|| "no filesystem mark anchor".to_owned());
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!(
-                            "fanotify could not monitor Btrfs filesystem {:02x?}: \
-                             directory-mark fallback failed ({error}); filesystem mark: {cause}",
-                            fsid
-                        ),
-                    ));
                 }
             }
         }
@@ -212,20 +209,26 @@ impl WatchSession {
         self.groups.iter().all(|group| group.rename_events)
     }
 
-    pub fn requires_directory_marks(&self, fsid: &[u8; 16]) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.fsid == *fsid && group.mark_mode == MarkMode::Directories)
+    pub fn requires_directory_marks(&self, fsid: &[u8; 16], mount_path: &Path) -> bool {
+        self.groups.iter().any(|group| {
+            group.fsid == *fsid
+                && group.mark_mode == MarkMode::Directories
+                && group.scope_roots.iter().any(|root| root == mount_path)
+        })
     }
 
     pub fn add_directory_marks(
         &mut self,
         fsid: &[u8; 16],
+        mount_path: &Path,
         directories: &[PathBuf],
     ) -> io::Result<usize> {
         let mut marked = 0;
         for group in &mut self.groups {
-            if group.fsid != *fsid || group.mark_mode != MarkMode::Directories {
+            if group.fsid != *fsid
+                || group.mark_mode != MarkMode::Directories
+                || !group.scope_roots.iter().any(|root| root == mount_path)
+            {
                 continue;
             }
             for directory in directories {
@@ -246,7 +249,7 @@ impl WatchSession {
     pub fn drain_pending(
         &mut self,
         search_root: &Path,
-        ignored_paths: &[PathBuf],
+        ignored_paths: &IgnoreRules,
     ) -> Result<Vec<Change>, WatchError> {
         let started = Instant::now();
         let mut bytes_read = 0_usize;
@@ -271,7 +274,7 @@ impl WatchSession {
     pub fn wait_for_changes(
         &mut self,
         search_root: &Path,
-        ignored_paths: &[PathBuf],
+        ignored_paths: &IgnoreRules,
     ) -> Result<Vec<Change>, WatchError> {
         let mut descriptors: Vec<PollFd> = self
             .groups
@@ -555,7 +558,7 @@ fn parse_events(
     group: &mut WatchGroup,
     buffer: &[u8],
     search_root: &Path,
-    ignored_paths: &[PathBuf],
+    ignored_paths: &IgnoreRules,
 ) -> Result<Vec<Change>, WatchError> {
     let mut changes = Vec::new();
     let mut offset = 0_usize;
@@ -599,7 +602,7 @@ fn parse_event(
     metadata: &FanotifyEventMetadata,
     event: &[u8],
     search_root: &Path,
-    ignored_paths: &[PathBuf],
+    ignored_paths: &IgnoreRules,
 ) -> Result<Vec<Change>, WatchError> {
     let mut position = metadata.metadata_len as usize;
     let mut normal = Vec::new();
@@ -691,14 +694,13 @@ fn parse_event(
 fn expand_directory_changes(
     group: &mut WatchGroup,
     changes: Vec<Change>,
-    ignored_paths: &[PathBuf],
+    ignored_paths: &IgnoreRules,
 ) -> Result<Vec<Change>, WatchError> {
     let mut expanded = Vec::new();
     for change in changes {
         match change {
-            Change::Created(path) if crate::config::path_is_ignored(&path, ignored_paths) => {}
-            Change::ResyncRequired(path, _)
-                if crate::config::path_is_ignored(&path, ignored_paths) => {}
+            Change::Created(path) if ignored_paths.is_ignored(&path) => {}
+            Change::ResyncRequired(path, _) if ignored_paths.is_ignored(&path) => {}
             Change::ResyncRequired(path, reason) => {
                 expanded.push(Change::ResyncRequired(path, reason))
             }
@@ -719,17 +721,14 @@ fn expand_directory_changes(
                 }
                 Err(error) => return Err(error.into()),
             },
-            Change::Deleted(path) if crate::config::path_is_ignored(&path, ignored_paths) => {}
+            Change::Deleted(path) if ignored_paths.is_ignored(&path) => {}
             Change::Deleted(path) => {
                 group.forget_directory_tree(&path);
                 expanded.push(Change::Deleted(path));
             }
             Change::Renamed(old_path, new_path)
-                if crate::config::path_is_ignored(&old_path, ignored_paths)
-                    && crate::config::path_is_ignored(&new_path, ignored_paths) => {}
-            Change::Renamed(old_path, new_path)
-                if crate::config::path_is_ignored(&old_path, ignored_paths) =>
-            {
+                if ignored_paths.is_ignored(&old_path) && ignored_paths.is_ignored(&new_path) => {}
+            Change::Renamed(old_path, new_path) if ignored_paths.is_ignored(&old_path) => {
                 if std::fs::symlink_metadata(&new_path).is_ok_and(|metadata| metadata.is_dir()) {
                     if group.mark_mode == MarkMode::Directories {
                         group.mark_directory(&new_path)?;
@@ -741,9 +740,7 @@ fn expand_directory_changes(
                 }
                 expanded.push(Change::Created(new_path));
             }
-            Change::Renamed(old_path, new_path)
-                if crate::config::path_is_ignored(&new_path, ignored_paths) =>
-            {
+            Change::Renamed(old_path, new_path) if ignored_paths.is_ignored(&new_path) => {
                 group.forget_directory_tree(&old_path);
                 expanded.push(Change::Deleted(old_path));
             }

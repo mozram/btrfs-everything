@@ -51,8 +51,9 @@ its watch root and ignore paths before enabling:
 sudoedit /etc/cari/watch.conf
 ```
 
-Installation preserves an existing config and reloads systemd. The unit is
-**not enabled or started** by installation. Enable it explicitly when ready:
+Installation first stops the service if it is currently active, preserves an
+existing config, and reloads systemd. It leaves an active service stopped and
+does not enable the unit. Start it explicitly when ready:
 
 ```sh
 sudo systemctl enable --now cari-watch.service
@@ -130,11 +131,15 @@ sudo ./target/release/cari watch --config ~/.config/btrfs-everything/watch.conf
   folders, and whether correlated rename events are supported.
 - A watch config file uses `key = path` lines. Set one `watch_root` and any
   number of `ignore` paths; relative ignores are relative to the watch root.
-  Ignore paths exclude that folder and all descendants from emitted events.
-  A positional root overrides `watch_root`. For example:
+  Ignore rules exclude matching directories and all descendants from the RAM
+  cache and emitted events. `*` and `?` match within one path component;
+  `**` as a whole component matches zero or more directory components. For
+  example, `**/.git` ignores Git metadata directories at any depth. A
+  positional root overrides `watch_root`. For example:
 
   ```text
   watch_root = /home
+  ignore = **/.git
   ignore = .cache/google-chrome
   ignore = .config/chromium/Default/Cache
   ```
