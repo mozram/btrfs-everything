@@ -6,6 +6,57 @@ cd "$script_dir"
 
 ./build.sh release
 
+if ! command -v busctl >/dev/null 2>&1; then
+    printf 'busctl is required to manage the cari KRunner D-Bus service.\n' >&2
+    exit 1
+fi
+
+krunner_was_running=0
+if command -v pgrep >/dev/null 2>&1 && pgrep -x krunner >/dev/null 2>&1; then
+    if ! command -v kquitapp6 >/dev/null 2>&1; then
+        printf 'KRunner is active, but kquitapp6 is unavailable; refusing to replace the runner.\n' >&2
+        exit 1
+    fi
+    kquitapp6 krunner
+    krunner_was_running=1
+elif ! command -v pgrep >/dev/null 2>&1; then
+    printf 'pgrep is unavailable; KRunner may need a manual restart after installation.\n' >&2
+fi
+
+runner_status=$(busctl --user status org.cari.KRunner 2>/dev/null) || runner_status=
+if [ -n "$runner_status" ]; then
+    runner_pid=$(printf '%s\n' "$runner_status" | sed -n 's/^PID=//p')
+    case "$runner_pid" in
+        ''|*[!0-9]*)
+            printf 'Could not identify the active org.cari.KRunner process; refusing to replace it.\n' >&2
+            exit 1
+            ;;
+    esac
+    if [ -r "/proc/$runner_pid/comm" ]; then
+        IFS= read -r process_name < "/proc/$runner_pid/comm"
+        if [ "$process_name" != "cari-krunner" ]; then
+            printf 'org.cari.KRunner is owned by unexpected process %s; refusing to stop it.\n' \
+                "$process_name" >&2
+            exit 1
+        fi
+        kill -TERM "$runner_pid"
+        wait_attempt=0
+        while [ "$wait_attempt" -lt 50 ] && [ -r "/proc/$runner_pid/comm" ]; do
+            IFS= read -r process_name < "/proc/$runner_pid/comm" || process_name=
+            [ "$process_name" = "cari-krunner" ] || break
+            sleep 0.1
+            wait_attempt=$((wait_attempt + 1))
+        done
+        if [ -r "/proc/$runner_pid/comm" ]; then
+            IFS= read -r process_name < "/proc/$runner_pid/comm" || process_name=
+            if [ "$process_name" = "cari-krunner" ]; then
+                printf 'cari-krunner process %s did not exit after SIGTERM.\n' "$runner_pid" >&2
+                exit 1
+            fi
+        fi
+    fi
+fi
+
 binary="$HOME/.local/bin/cari-krunner"
 desktop_dir="$HOME/.local/share/krunner/dbusplugins"
 service_dir="$HOME/.local/share/dbus-1/services"
@@ -36,10 +87,10 @@ else
     printf 'busctl is unavailable; reload the user D-Bus activation configuration manually.\n' >&2
 fi
 
-if command -v kquitapp6 >/dev/null 2>&1 && pgrep -x krunner >/dev/null 2>&1; then
-    kquitapp6 krunner
+if [ "$krunner_was_running" -eq 1 ]; then
+    printf 'KRunner was stopped; it will reload the runner when it starts again.\n'
 else
-    printf 'KRunner is not running; the runner will be available when it starts.\n'
+    printf 'KRunner was not detected; it will load the runner when it starts.\n'
 fi
 
 printf 'Installed cari-krunner to %s\n' "$binary"

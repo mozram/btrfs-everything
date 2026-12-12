@@ -712,13 +712,12 @@ static char *parent_directory(const char *path)
         return strdup(".");
     if (slash == 1)
         return strdup("/");
-    while (slash > 1 && path[slash - 1] == '/')
-        slash--;
-    char *parent = malloc(slash);
+    const size_t parent_length = slash - 1;
+    char *parent = malloc(parent_length + 1);
     if (parent == NULL)
         return NULL;
-    memcpy(parent, path, slash - 1);
-    parent[slash - 1] = '\0';
+    memcpy(parent, path, parent_length);
+    parent[parent_length] = '\0';
     return parent;
 }
 

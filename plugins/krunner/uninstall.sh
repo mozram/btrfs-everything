@@ -49,5 +49,11 @@ if command -v busctl >/dev/null 2>&1; then
 fi
 
 rm -f -- "$desktop" "$service" "$binary"
+if command -v busctl >/dev/null 2>&1; then
+    busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
+        org.freedesktop.DBus ReloadConfig >/dev/null
+else
+    printf 'busctl is unavailable; reload the user D-Bus activation configuration manually.\n' >&2
+fi
 printf 'Removed cari-krunner, its KRunner entry, and its D-Bus activation file.\n'
 printf 'The cari watch process and its socket were left untouched.\n'

@@ -22,7 +22,8 @@ cd plugins/krunner
 The installer places the binary in `~/.local/bin`, the KRunner desktop entry
 in `~/.local/share/krunner/dbusplugins`, and the D-Bus activation file in
 `~/.local/share/dbus-1/services`. It reloads user D-Bus activation definitions
-and restarts KRunner when it is running.
+and quits KRunner when it is running so the updated runner is loaded on its
+next start.
 `uninstall.sh` removes those files, stops the active `cari-krunner` D-Bus
 process, and restarts KRunner; it leaves `cari watch` and its socket untouched.
 This setup targets Plasma 6/DBus2; Plasma 5 uses different runner discovery
