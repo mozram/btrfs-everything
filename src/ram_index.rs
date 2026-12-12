@@ -1,5 +1,4 @@
 use std::cell::UnsafeCell;
-use std::collections::BinaryHeap;
 use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::ops::{Deref, DerefMut};
@@ -355,10 +354,30 @@ impl RamIndex {
             return Ok(Vec::new());
         }
         let query = query.to_lowercase();
-        let mut matches = BinaryHeap::with_capacity(limit.saturating_add(1));
+        let query_has_separator = query.contains('/');
+        let prefix_matches: Vec<u64> = self
+            .prefixes
+            .iter()
+            .filter(|prefix| {
+                prefix
+                    .path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .map(|prefix| prefix.tree_id)
+            .collect();
+        let mut matches = Vec::with_capacity(limit);
         let mut path_scratch = Vec::new();
         for index in 0..self.entries.len() {
-            if self.entries[index].deleted {
+            let entry = self.entries[index];
+            if entry.deleted {
+                continue;
+            }
+            if !query_has_separator
+                && !prefix_matches.contains(&entry.subvol_id)
+                && !self.path_components_contain(index, &query)?
+            {
                 continue;
             }
             let Some(path) = self.path_for_entry_with_scratch(index, &mut path_scratch)? else {
@@ -377,13 +396,43 @@ impl RamIndex {
                 continue;
             }
             matches.push(path_text.to_owned());
-            if matches.len() > limit {
-                matches.pop();
+            if matches.len() == limit {
+                break;
             }
         }
-        let mut results = matches.into_vec();
-        results.sort_unstable();
-        Ok(results)
+        Ok(matches)
+    }
+
+    fn path_components_contain(&self, index: usize, query: &str) -> io::Result<bool> {
+        let tree_id = self.entries[index].subvol_id;
+        let mut current = index;
+        loop {
+            let entry = self.entries[current];
+            if entry.deleted {
+                return Ok(false);
+            }
+            if self.name_contains(current, query)? {
+                return Ok(true);
+            }
+            if entry.parent_inode == ROOT_INODE {
+                return Ok(false);
+            }
+            let Some(parent) = self.find_inode(tree_id, entry.parent_inode) else {
+                return Ok(false);
+            };
+            current = parent;
+        }
+    }
+
+    fn name_contains(&self, index: usize, query: &str) -> io::Result<bool> {
+        let name = self.entry_name(index)?;
+        if query.is_ascii() && name.is_ascii() {
+            let query = query.as_bytes();
+            return Ok(name
+                .windows(query.len())
+                .any(|window| window.eq_ignore_ascii_case(query)));
+        }
+        Ok(String::from_utf8_lossy(name).to_lowercase().contains(query))
     }
 
     fn path_parent<'a>(&self, path: &'a Path) -> Option<(u64, u64, &'a [u8])> {
