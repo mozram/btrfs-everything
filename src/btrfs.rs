@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::mem::{offset_of, size_of};
@@ -16,6 +16,7 @@ const FS_TREE_ROOT_INODE: u64 = 256;
 const ROOT_REF_KEY: u32 = 156;
 const ROOT_ITEM_KEY: u32 = 132;
 const INODE_REF_KEY: u32 = 12;
+const INODE_ITEM_KEY: u32 = 1;
 const ROOT_SUBVOL_RDONLY: u64 = 1;
 
 #[repr(C)]
@@ -142,6 +143,22 @@ struct InodeLookupArgs {
     name: [i8; 4080],
 }
 
+#[repr(C)]
+struct FsInfoArgs {
+    max_id: u64,
+    num_devices: u64,
+    fsid: [u8; 16],
+    nodesize: u32,
+    sectorsize: u32,
+    clone_alignment: u32,
+    csum_type: u16,
+    csum_size: u16,
+    flags: u64,
+    generation: u64,
+    metadata_uuid: [u8; 16],
+    reserved: [u8; 944],
+}
+
 const IOC_TREE_SEARCH_V2: std::ffi::c_ulong = ioc(
     IOC_READ | IOC_WRITE,
     BTRFS_IOCTL_MAGIC,
@@ -160,7 +177,10 @@ const IOC_GET_SUBVOL_INFO: std::ffi::c_ulong = ioc(
     60,
     size_of::<GetSubvolumeInfo>(),
 );
+const IOC_FS_INFO: std::ffi::c_ulong =
+    ioc(IOC_READ, BTRFS_IOCTL_MAGIC, 31, size_of::<FsInfoArgs>());
 const ROOT_ITEM_FLAGS_OFFSET: usize = offset_of!(RootItemFlagsPrefix, flags);
+const INODE_ITEM_MODE_OFFSET: usize = offset_of!(BtrfsInodeItemDisk, mode);
 
 #[derive(Clone, Debug)]
 pub struct RootRef {
@@ -184,6 +204,7 @@ pub struct Entry {
     pub parent_inode: u64,
     pub name: OsString,
     pub path: Option<PathBuf>,
+    pub is_directory: bool,
 }
 
 pub fn mounted_tree_id(mount_fd: RawFd) -> io::Result<u64> {
@@ -194,6 +215,16 @@ pub fn mounted_tree_id(mount_fd: RawFd) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.tree_id)
+}
+
+pub fn filesystem_id(mount_fd: RawFd) -> io::Result<[u8; 16]> {
+    let mut info = unsafe { std::mem::zeroed::<FsInfoArgs>() };
+    // SAFETY: info matches the fixed 1 KiB BTRFS_IOC_FS_INFO structure.
+    let result = unsafe { ioctl(mount_fd, IOC_FS_INFO, &mut info) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.fsid)
 }
 
 fn scan_tree<F>(
@@ -465,15 +496,60 @@ fn lookup_inode_path(mount_fd: RawFd, tree_id: u64, inode: u64) -> io::Result<Pa
 }
 
 pub fn scan_entries(mount_fd: RawFd, subvolumes: &[Subvolume]) -> io::Result<Vec<Entry>> {
+    scan_entries_with_types(mount_fd, subvolumes, false)
+}
+
+pub fn scan_entries_for_watch(mount_fd: RawFd, subvolumes: &[Subvolume]) -> io::Result<Vec<Entry>> {
+    scan_entries_with_types(mount_fd, subvolumes, true)
+}
+
+fn scan_entries_with_types(
+    mount_fd: RawFd,
+    subvolumes: &[Subvolume],
+    scan_directory_types: bool,
+) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for subvolume in subvolumes {
+        let mut directory_inodes = HashSet::new();
+        if scan_directory_types {
+            scan_tree(
+                mount_fd,
+                subvolume.tree_id,
+                INODE_ITEM_KEY,
+                0,
+                u64::MAX,
+                |header, data| {
+                    let mode_end = INODE_ITEM_MODE_OFFSET + size_of::<u32>();
+                    if data.len() < mode_end {
+                        return Err(invalid_data("truncated Btrfs inode item"));
+                    }
+                    let mode = u32::from_le_bytes(
+                        data[INODE_ITEM_MODE_OFFSET..mode_end]
+                            .try_into()
+                            .expect("validated inode mode"),
+                    );
+                    if mode & 0o170000 == 0o040000 {
+                        directory_inodes.insert(header.objectid);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
         scan_tree(
             mount_fd,
             subvolume.tree_id,
             INODE_REF_KEY,
             0,
             u64::MAX,
-            |header, data| append_inode_refs(&mut entries, subvolume.tree_id, header, data),
+            |header, data| {
+                append_inode_refs(
+                    &mut entries,
+                    subvolume.tree_id,
+                    &directory_inodes,
+                    header,
+                    data,
+                )
+            },
         )?;
     }
     Ok(entries)
@@ -482,6 +558,7 @@ pub fn scan_entries(mount_fd: RawFd, subvolumes: &[Subvolume]) -> io::Result<Vec
 fn append_inode_refs(
     entries: &mut Vec<Entry>,
     tree_id: u64,
+    directory_inodes: &HashSet<u64>,
     header: &SearchHeader,
     data: &[u8],
 ) -> io::Result<()> {
@@ -515,6 +592,7 @@ fn append_inode_refs(
             parent_inode: header.offset,
             name: OsString::from_vec(name.to_vec()),
             path: None,
+            is_directory: directory_inodes.contains(&header.objectid),
         });
     }
     Ok(())

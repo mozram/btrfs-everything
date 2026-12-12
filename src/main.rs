@@ -1,19 +1,29 @@
 mod btrfs;
 mod cli;
+mod config;
 mod index;
 mod linux;
 mod mounts;
+mod protocol;
 mod signals;
+mod watcher;
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use index::{matches_query, FileIndex};
 use linux::{O_DIRECTORY, O_RDONLY};
+
+struct MountedRoot {
+    path: PathBuf,
+    mount: std::fs::File,
+    tree_id: u64,
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -34,6 +44,7 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         cli::Command::Search(arguments) => run_search(arguments),
+        cli::Command::Watch(arguments) => run_watch(arguments),
     }
 }
 
@@ -50,56 +61,10 @@ fn run_search(arguments: cli::SearchOptions) -> io::Result<()> {
 
     let discovered_mounts = mounts::list_btrfs_mounts()?;
     let candidates = mounts::mounts_at_or_below(&search_root, &discovered_mounts);
-    let mut valid_mounts = Vec::new();
-    let mut seen_mounts = HashSet::new();
-    for candidate in candidates {
-        let mount_path = match std::fs::canonicalize(&candidate) {
-            Ok(path) if path.starts_with(&search_root) => path,
-            Ok(_) => continue,
-            Err(error) => {
-                eprintln!(
-                    "Skipping unavailable Btrfs mount {}: {error}",
-                    candidate.display()
-                );
-                continue;
-            }
-        };
-        if !seen_mounts.insert(mount_path.clone()) {
-            continue;
-        }
-        let mount = match OpenOptions::new()
-            .read(true)
-            .custom_flags(O_DIRECTORY | O_RDONLY)
-            .open(&mount_path)
-        {
-            Ok(mount) if mount.metadata()?.is_dir() => mount,
-            Ok(_) => {
-                eprintln!(
-                    "Skipping non-directory Btrfs mount {}",
-                    mount_path.display()
-                );
-                continue;
-            }
-            Err(error) => {
-                eprintln!(
-                    "Skipping unavailable Btrfs mount {}: {error}",
-                    mount_path.display()
-                );
-                continue;
-            }
-        };
-        let tree_id = match btrfs::mounted_tree_id(mount.as_raw_fd()) {
-            Ok(tree_id) => tree_id,
-            Err(error) => {
-                eprintln!(
-                    "Skipping invalid Btrfs mount {}: {error}",
-                    mount_path.display()
-                );
-                continue;
-            }
-        };
-        valid_mounts.push((mount_path, mount, tree_id));
-    }
+    let valid_mounts: Vec<MountedRoot> = open_valid_mounts(&candidates)
+        .into_iter()
+        .filter(|mount| mount.path.starts_with(&search_root))
+        .collect();
     if valid_mounts.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -112,35 +77,35 @@ fn run_search(arguments: cli::SearchOptions) -> io::Result<()> {
 
     eprintln!("Search root: {}", search_root.display());
     eprintln!("Using Btrfs mount point(s):");
-    for (mount_path, _, _) in &valid_mounts {
-        eprintln!("  {}", mount_path.display());
+    for mount in &valid_mounts {
+        eprintln!("  {}", mount.path.display());
     }
 
     let mut total_entries = 0_usize;
     let mut printed_paths = HashSet::new();
     let mut matches = 0_usize;
     let mut printed_default_paths = 0_usize;
-    for (mount_path, mount, tree_id) in valid_mounts {
+    for mount in valid_mounts {
         let discovery_start = Instant::now();
         let (root_refs, subvolumes) = btrfs::discover_subvolumes(
-            mount.as_raw_fd(),
-            tree_id,
-            &mount_path,
+            mount.mount.as_raw_fd(),
+            mount.tree_id,
+            &mount.path,
             arguments.include_snapshots,
         )?;
         eprintln!(
             "  subvolume discovery for {}: {:.3} s ({} subvolumes; {} root references)",
-            mount_path.display(),
+            mount.path.display(),
             discovery_start.elapsed().as_secs_f64(),
             subvolumes.len(),
             root_refs.len()
         );
 
         let scan_start = Instant::now();
-        let entries = btrfs::scan_entries(mount.as_raw_fd(), &subvolumes)?;
+        let entries = btrfs::scan_entries(mount.mount.as_raw_fd(), &subvolumes)?;
         eprintln!(
             "  metadata scan for {}: {:.3} s ({} entries)",
-            mount_path.display(),
+            mount.path.display(),
             scan_start.elapsed().as_secs_f64(),
             entries.len()
         );
@@ -150,7 +115,7 @@ fn run_search(arguments: cli::SearchOptions) -> io::Result<()> {
         let index = FileIndex::build(entries, &subvolumes)?;
         eprintln!(
             "  path reconstruction for {}: {:.3} s",
-            mount_path.display(),
+            mount.path.display(),
             index_start.elapsed().as_secs_f64()
         );
 
@@ -184,4 +149,232 @@ fn run_search(arguments: cli::SearchOptions) -> io::Result<()> {
     );
 
     Ok(())
+}
+
+fn open_valid_mounts(paths: &[PathBuf]) -> Vec<MountedRoot> {
+    let mut mounts = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in paths {
+        let path = match std::fs::canonicalize(candidate) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!(
+                    "Skipping unavailable Btrfs mount {}: {error}",
+                    candidate.display()
+                );
+                continue;
+            }
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let mount = match OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_RDONLY)
+            .open(&path)
+        {
+            Ok(mount) => mount,
+            Err(error) => {
+                eprintln!(
+                    "Skipping unavailable Btrfs mount {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        match mount.metadata() {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                eprintln!("Skipping non-directory Btrfs mount {}", path.display());
+                continue;
+            }
+            Err(error) => {
+                eprintln!(
+                    "Skipping unreadable Btrfs mount {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
+        }
+        let tree_id = match btrfs::mounted_tree_id(mount.as_raw_fd()) {
+            Ok(tree_id) => tree_id,
+            Err(error) => {
+                eprintln!("Skipping invalid Btrfs mount {}: {error}", path.display());
+                continue;
+            }
+        };
+        mounts.push(MountedRoot {
+            path,
+            mount,
+            tree_id,
+        });
+    }
+    mounts
+}
+
+fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
+    signals::install()?;
+    let config = arguments
+        .config_file
+        .as_deref()
+        .map(config::load)
+        .transpose()?
+        .unwrap_or_default();
+    let search_root_argument = arguments.search_root.or(config.watch_root).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "watch requires a root path or a watch_root in --config",
+        )
+    })?;
+    let search_root = std::fs::canonicalize(&search_root_argument)?;
+    if !std::fs::metadata(&search_root)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "watch root must be a directory",
+        ));
+    }
+    let ignored_paths = config::resolve_ignore_paths(&search_root, &config.ignore_paths)?;
+
+    let all_paths = mounts::list_btrfs_mounts()?;
+    let all_mounts = open_valid_mounts(&all_paths);
+    let selected_mounts: Vec<&MountedRoot> = all_mounts
+        .iter()
+        .filter(|mount| mount.path.starts_with(&search_root))
+        .collect();
+    if selected_mounts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "no valid Btrfs mount point at or below {}",
+                search_root.display()
+            ),
+        ));
+    }
+
+    let mut anchors = Vec::with_capacity(all_mounts.len());
+    for mount in &all_mounts {
+        match btrfs::filesystem_id(mount.mount.as_raw_fd()) {
+            Ok(fsid) => anchors.push(watcher::Anchor {
+                fsid,
+                tree_id: mount.tree_id,
+                path: mount.path.clone(),
+                fd: mount.mount.as_raw_fd(),
+            }),
+            Err(error) if mount.path.starts_with(&search_root) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot identify Btrfs filesystem for {}: {error}",
+                        mount.path.display()
+                    ),
+                ));
+            }
+            Err(error) => eprintln!(
+                "Skipping Btrfs watch anchor {}: {error}",
+                mount.path.display()
+            ),
+        }
+    }
+    let selected_anchors: Vec<watcher::Anchor> = anchors
+        .iter()
+        .filter(|anchor| anchor.path.starts_with(&search_root))
+        .cloned()
+        .collect();
+    if selected_anchors.len() != selected_mounts.len() {
+        return Err(io::Error::other(
+            "could not identify every selected Btrfs filesystem",
+        ));
+    }
+
+    let mut watch_session = watcher::WatchSession::initialize(&anchors, &selected_anchors)?;
+    for mount in &selected_mounts {
+        let fsid = selected_anchors
+            .iter()
+            .find(|anchor| anchor.path == mount.path)
+            .map(|anchor| anchor.fsid)
+            .ok_or_else(|| io::Error::other("missing filesystem identity for selected mount"))?;
+        if !watch_session.requires_directory_marks(&fsid) {
+            continue;
+        }
+        let (_, subvolumes) = btrfs::discover_subvolumes(
+            mount.mount.as_raw_fd(),
+            mount.tree_id,
+            &mount.path,
+            arguments.include_snapshots,
+        )?;
+        let entries = btrfs::scan_entries_for_watch(mount.mount.as_raw_fd(), &subvolumes)?;
+        let index = FileIndex::build(entries, &subvolumes)?;
+        let mut directories: HashSet<PathBuf> = subvolumes
+            .iter()
+            .map(|subvolume| subvolume.prefix.clone())
+            .collect();
+        directories.extend(
+            index
+                .entries
+                .iter()
+                .filter_map(|entry| entry.is_directory.then(|| entry.path.clone()).flatten()),
+        );
+        let directories: Vec<PathBuf> = directories
+            .into_iter()
+            .filter(|path| !config::path_is_ignored(path, &ignored_paths))
+            .collect();
+        let marked = watch_session.add_directory_marks(&fsid, &directories)?;
+        eprintln!(
+            "directory-mark prepass for {}: marked {marked} directories",
+            mount.path.display()
+        );
+    }
+    let selected_paths: Vec<PathBuf> = selected_mounts
+        .iter()
+        .map(|mount| mount.path.clone())
+        .collect();
+    protocol::emit_watch_ready(
+        &search_root,
+        &selected_paths,
+        &watch_session.anchor_paths(),
+        watch_session.rename_events_supported(),
+        &ignored_paths,
+    )?;
+
+    let pending = match watch_session.drain_pending(&search_root, &ignored_paths) {
+        Ok(events) => events,
+        Err(error) => return report_watch_error(error),
+    };
+    emit_changes(pending)?;
+
+    while !signals::requested() {
+        match watch_session.wait_for_changes(&search_root, &ignored_paths) {
+            Ok(events) => emit_changes(events)?,
+            Err(error) => return report_watch_error(error),
+        }
+    }
+    Ok(())
+}
+
+fn emit_changes(changes: Vec<watcher::Change>) -> io::Result<()> {
+    for change in changes {
+        match change {
+            watcher::Change::Created(path) => protocol::emit_created(&path)?,
+            watcher::Change::Deleted(path) => protocol::emit_deleted(&path)?,
+            watcher::Change::Renamed(old_path, new_path) => {
+                protocol::emit_renamed(&old_path, &new_path)?
+            }
+            watcher::Change::ResyncRequired(path, reason) => {
+                protocol::emit_resync_required(&path, reason)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn report_watch_error(error: watcher::WatchError) -> io::Result<()> {
+    let (code, message) = match &error {
+        watcher::WatchError::QueueOverflow => (
+            "queue_overflow",
+            String::from("fanotify queue overflow; rebuild the watched index"),
+        ),
+        watcher::WatchError::Io(error) => ("watch_failed", error.to_string()),
+    };
+    protocol::emit_error(code, &message, true)?;
+    Err(io::Error::other(error.to_string()))
 }
