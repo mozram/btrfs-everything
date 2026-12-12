@@ -11,7 +11,8 @@ path reconstruction, and a foreground change-monitor process for GUI clients.
 - Rust and Cargo
 - The backend uses Btrfs and fanotify Linux APIs. Its RAM cache uses `libc`
   only for the pthread read/write lock and peer-credential socket interface.
-- The optional KRunner runner needs Qt 6 Core/Gui/Network, KF6Runner, and CMake.
+- The optional C KRunner D-Bus runner needs a C compiler, CMake, Ninja,
+  pkg-config, and `libsystemd` development files.
 - Sufficient privileges for Btrfs tree-search ioctls; on this system, scanning
   required running with elevated privileges
 - For `watch`, permission to resolve fanotify file handles (typically
@@ -137,9 +138,10 @@ Search paths are written to standard output. In watch mode, protocol events
 remain on standard output; pass `--verbose` to show setup diagnostics on
 standard error. Stop an in-progress search or watcher with Ctrl-C or SIGTERM.
 
-## KRunner PoC
+## KRunner integration
 
-A Plasma 6 KRunner runner under [plugins/](./plugins/) queries the live
-`cari watch` RAM cache over the Unix socket. It does not use a database and
-returns no results when the watcher is not running. See
-[plugins/README.md](./plugins/README.md) for build and installation steps.
+The C D-Bus runner in [plugins/krunner/](./plugins/krunner/) registers
+`org.cari.KRunner` and queries the live `cari watch` RAM cache over the Unix
+socket. It requires no database and returns an offline status if the watcher
+isn't running. See [plugins/README.md](./plugins/README.md) for build and
+installation steps.

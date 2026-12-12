@@ -1,63 +1,69 @@
-# KRunner socket integration
+# Plasma 6 KRunner D-Bus runner
 
-The native Plasma 6 KRunner runner queries the in-memory cache owned by
-`cari watch`. There is no separate indexer service or persistent database.
-KRunner runs unprivileged; start the watcher with the privileges required for
-Btrfs and fanotify.
+`plugins/krunner/` contains `cari-krunner`, a C D-Bus service that implements
+`org.kde.krunner1`. KRunner calls it as you type; it queries the RAM cache
+owned by `cari watch` over a Unix socket. There is no database or separate
+indexer service.
 
-## Build and install the runner
+## Requirements and build
 
-Requirements: Plasma 6/KF6Runner, Qt 6 Core/Gui/Network, CMake, and a C++
-compiler.
+Requires KDE Plasma 6, a C compiler, CMake 3.21+, Ninja, pkg-config, and the
+`libsystemd` development package.
 
 ```sh
-cmake -S plugins/krunner-btrfs -B /tmp/krunner-btrfs-build -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/krunner-btrfs-build
-cmake --install /tmp/krunner-btrfs-build --prefix "$HOME/.local"
+cd plugins/krunner
+./build.sh             # Release
+./build.sh debug        # AddressSanitizer and UndefinedBehaviorSanitizer
+./build.sh clean
+./install.sh
+./uninstall.sh
 ```
 
-## Run the cache and socket
+The installer places the binary in `~/.local/bin`, the KRunner desktop entry
+in `~/.local/share/krunner/dbusplugins`, and the D-Bus activation file in
+`~/.local/share/dbus-1/services`. It reloads user D-Bus activation definitions
+and restarts KRunner when it is running.
+`uninstall.sh` removes those files, stops the active `cari-krunner` D-Bus
+process, and restarts KRunner; it leaves `cari watch` and its socket untouched.
+This setup targets Plasma 6/DBus2; Plasma 5 uses different runner discovery
+paths and is not covered here.
 
-Build `cari`, configure the folder to watch, and run it in a terminal:
+## Run `cari watch`
+
+From the repository root, start the watcher with the Btrfs/fanotify privileges
+it needs:
 
 ```sh
 ./build.sh release
 sudo ./target/release/cari watch --config examples/watch.conf --verbose
 ```
 
-`cari watch` builds its path cache in RAM, emits the existing JSON Lines watch
-protocol on stdout, and listens on `/run/cari/search.sock` with mode `0666`.
-Stop it with Ctrl-C. For a custom socket path, set `CARI_SOCKET` for both
-`cari watch` and KRunner.
+`cari watch` keeps its path cache in RAM, continues to emit JSON Lines on
+stdout, and serves `/run/cari/search.sock` with mode `0666`. It filters socket
+results using the connecting user's credentials and filesystem permissions.
+Stop the watcher with Ctrl-C; the cache and socket disappear when it exits.
 
-Clients send one UTF-8 line:
+## Socket protocol
+
+Send one UTF-8 request line:
 
 ```text
 <substring>
 <limit><TAB><substring>
 ```
 
-The limit defaults to 25 and is capped at 100. The response is a list of full
-paths separated by newlines; the server closes the connection after replying.
-Peer credentials and filesystem permission bits restrict results to paths the
-requesting user may traverse and read. KRunner uses a 200 ms query timeout,
-shows the filename and full path, and opens the result with the desktop handler.
-If the watcher is not running, KRunner returns no results.
-
-`/run/cari/search.sock` is the default. Example override:
+The default limit is 25; the maximum is 100. Matching is a case-insensitive
+substring search over full paths. The server responds with newline-separated
+paths and closes the connection. For example:
 
 ```sh
-export CARI_SOCKET="$XDG_RUNTIME_DIR/cari-search.sock"
+printf '25\t.pdf\n' | socat -t 2 - UNIX-CONNECT:/run/cari/search.sock
 ```
 
-Set the same variable in KRunner's environment if the socket is not at the
-default path.
+The D-Bus API exposes `Match(s)`, `Actions()`, and `Run(ss)`. KRunner waits up
+to 150 ms for the socket. If `cari watch` is unavailable or the request times
+out, it displays a status match instead of stalling.
 
-## Notes
-
-- The cache is rebuilt at watcher startup and on `resync_required` events.
-- A 1 GiB cache-memory limit is enforced; exceeding it terminates `cari watch`
-  with an error.
-- The cache stores paths only. It does not index file contents or metadata.
-- The initial scan still enumerates metadata for the relevant Btrfs mount even
-  when the configured watch root is a subdirectory.
+The socket path defaults to `/run/cari/search.sock`. Set `CARI_SOCKET` for
+`cari watch` and export it to the user D-Bus activation environment if using a
+custom path.

@@ -12,7 +12,7 @@ __pycache__/
 
 # In-tree CMake build output
 /build/
-/plugins/krunner-btrfs/build/
+/plugins/krunner/build/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Cari Search
+Comment=Search live Btrfs paths through cari
+Type=Service
+X-KDE-ServiceTypes=Plasma/Runner
+X-KDE-PluginInfo-Name=cari-search
+X-KDE-PluginInfo-Version=1.0
+X-Plasma-API=DBus2
+X-Plasma-DBusRunner-Service=org.cari.KRunner
+X-Plasma-DBusRunner-Path=/runner
+X-Plasma-Runner-Min-Letter-Count=2
+X-Plasma-Runner-Unique-Results=true
