@@ -9,12 +9,20 @@ pub fn list_btrfs_mounts() -> io::Result<Vec<PathBuf>> {
     Ok(parse_mount_info(&mount_info))
 }
 
-pub fn mounts_at_or_below(search_root: &Path, mounts: &[PathBuf]) -> Vec<PathBuf> {
-    mounts
+pub fn mounts_covering_or_below(search_root: &Path, mounts: &[PathBuf]) -> Vec<PathBuf> {
+    let mut selected: BTreeSet<PathBuf> = mounts
         .iter()
         .filter(|mount| mount.starts_with(search_root))
         .cloned()
-        .collect()
+        .collect();
+    if let Some(covering_mount) = mounts
+        .iter()
+        .filter(|mount| search_root.starts_with(mount))
+        .max_by_key(|mount| mount.components().count())
+    {
+        selected.insert(covering_mount.clone());
+    }
+    selected.into_iter().collect()
 }
 
 fn parse_mount_info(mount_info: &[u8]) -> Vec<PathBuf> {
@@ -88,15 +96,31 @@ mod tests {
     }
 
     #[test]
-    fn selects_only_mounts_at_or_below_the_search_root() {
+    fn selects_nearest_covering_mount_and_mounts_below_the_search_root() {
         let mounts = vec![
-            PathBuf::from("/home"),
-            PathBuf::from("/home/data"),
-            PathBuf::from("/home-old"),
             PathBuf::from("/"),
+            PathBuf::from("/home"),
+            PathBuf::from("/home/user/Documents/archive"),
+            PathBuf::from("/home-old"),
         ];
         assert_eq!(
-            mounts_at_or_below(Path::new("/home"), &mounts),
+            mounts_covering_or_below(Path::new("/home/user/Documents"), &mounts),
+            vec![
+                PathBuf::from("/home"),
+                PathBuf::from("/home/user/Documents/archive")
+            ]
+        );
+    }
+
+    #[test]
+    fn selects_exact_mount_and_nested_mounts_without_its_ancestors() {
+        let mounts = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/home"),
+            PathBuf::from("/home/data"),
+        ];
+        assert_eq!(
+            mounts_covering_or_below(Path::new("/home"), &mounts),
             vec![PathBuf::from("/home"), PathBuf::from("/home/data")]
         );
     }

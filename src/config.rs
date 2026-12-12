@@ -180,7 +180,10 @@ mod tests {
     #[test]
     fn example_watch_config_is_valid() {
         let config = parse(include_str!("../examples/watch.conf")).unwrap();
-        assert_eq!(config.watch_root, Some(PathBuf::from("/home/alice")));
+        assert_eq!(
+            config.watch_root,
+            Some(PathBuf::from("/home/mzramli/Documents"))
+        );
         assert_eq!(config.ignore_paths.len(), 7);
     }
 

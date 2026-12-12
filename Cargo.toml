@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2021"
 
 [[bin]]
-name = "btrfs-everything"
+name = "cari"
 path = "src/main.rs"
 
 [profile.release]

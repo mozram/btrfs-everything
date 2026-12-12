@@ -1,0 +1,12 @@
+[package]
+name = "btrfs-everything-indexer"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "cari"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = "0.32"
+serde_json = "1"

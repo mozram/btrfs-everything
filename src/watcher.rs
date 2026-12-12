@@ -99,7 +99,11 @@ impl From<io::Error> for WatchError {
 }
 
 impl WatchSession {
-    pub fn initialize(all_anchors: &[Anchor], selected_anchors: &[Anchor]) -> io::Result<Self> {
+    pub fn initialize(
+        all_anchors: &[Anchor],
+        selected_anchors: &[Anchor],
+        verbose: bool,
+    ) -> io::Result<Self> {
         let selected_fsids: HashSet<[u8; 16]> =
             selected_anchors.iter().map(|anchor| anchor.fsid).collect();
         let mut groups_by_fsid: HashMap<[u8; 16], Vec<&Anchor>> = HashMap::new();
@@ -139,24 +143,28 @@ impl WatchSession {
                 continue;
             }
 
-            eprintln!(
-                "FAN_MARK_FILESYSTEM unavailable for Btrfs filesystem {:02x?} ({})",
-                fsid,
-                last_error
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "no usable anchor".to_owned())
-            );
+            if verbose {
+                eprintln!(
+                    "FAN_MARK_FILESYSTEM unavailable for Btrfs filesystem {:02x?} ({})",
+                    fsid,
+                    last_error
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "no usable anchor".to_owned())
+                );
+            }
             let mut mount_group = None;
             if !selected_mounts.is_empty() {
                 match try_mount_group(fsid, &selected_mounts) {
                     Ok(group) => mount_group = Some(group),
                     Err(error) => {
-                        eprintln!(
-                            "Filesystem and mount marks unavailable for {} ({error}); \
-                             falling back to directory marks",
-                            selected_mounts[0].path.display()
-                        );
+                        if verbose {
+                            eprintln!(
+                                "Filesystem and mount marks unavailable for {} ({error}); \
+                                 falling back to directory marks",
+                                selected_mounts[0].path.display()
+                            );
+                        }
                     }
                 }
             }
@@ -165,7 +173,7 @@ impl WatchSession {
                 continue;
             }
 
-            match try_directory_group(fsid, &selected_mounts) {
+            match try_directory_group(fsid, &selected_mounts, verbose) {
                 Ok(group) => groups.push(group),
                 Err(error) => {
                     let cause = last_error
@@ -376,7 +384,11 @@ fn try_mount_group(fsid: [u8; 16], anchors: &[&Anchor]) -> io::Result<WatchGroup
     })
 }
 
-fn try_directory_group(fsid: [u8; 16], anchors: &[&Anchor]) -> io::Result<WatchGroup> {
+fn try_directory_group(
+    fsid: [u8; 16],
+    anchors: &[&Anchor],
+    verbose: bool,
+) -> io::Result<WatchGroup> {
     if anchors.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -400,10 +412,12 @@ fn try_directory_group(fsid: [u8; 16], anchors: &[&Anchor]) -> io::Result<WatchG
         group.allowed_devices.insert(device);
         group.mark_directory(&anchor.path)?;
     }
-    eprintln!(
-        "Using recursive fanotify directory marks for Btrfs filesystem {:02x?}",
-        fsid
-    );
+    if verbose {
+        eprintln!(
+            "Using recursive fanotify directory marks for Btrfs filesystem {:02x?}",
+            fsid
+        );
+    }
     Ok(group)
 }
 
@@ -688,23 +702,23 @@ fn expand_directory_changes(
             Change::ResyncRequired(path, reason) => {
                 expanded.push(Change::ResyncRequired(path, reason))
             }
-            Change::Created(path) if group.mark_mode == MarkMode::Directories => {
-                match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.is_dir() => {
+            Change::Created(path) => match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    if group.mark_mode == MarkMode::Directories {
                         group.mark_directory(&path)?;
-                        expanded.push(Change::Created(path.clone()));
-                        expanded.push(Change::ResyncRequired(
-                            path,
-                            "directory_created_after_snapshot",
-                        ));
                     }
-                    Ok(_) => expanded.push(Change::Created(path)),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        expanded.push(Change::Created(path))
-                    }
-                    Err(error) => return Err(error.into()),
+                    expanded.push(Change::Created(path.clone()));
+                    expanded.push(Change::ResyncRequired(
+                        path,
+                        "directory_contents_need_refresh",
+                    ));
                 }
-            }
+                Ok(_) => expanded.push(Change::Created(path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    expanded.push(Change::Created(path))
+                }
+                Err(error) => return Err(error.into()),
+            },
             Change::Deleted(path) if crate::config::path_is_ignored(&path, ignored_paths) => {}
             Change::Deleted(path) => {
                 group.forget_directory_tree(&path);
@@ -716,13 +730,13 @@ fn expand_directory_changes(
             Change::Renamed(old_path, new_path)
                 if crate::config::path_is_ignored(&old_path, ignored_paths) =>
             {
-                if group.mark_mode == MarkMode::Directories
-                    && std::fs::symlink_metadata(&new_path).is_ok_and(|metadata| metadata.is_dir())
-                {
-                    group.mark_directory(&new_path)?;
+                if std::fs::symlink_metadata(&new_path).is_ok_and(|metadata| metadata.is_dir()) {
+                    if group.mark_mode == MarkMode::Directories {
+                        group.mark_directory(&new_path)?;
+                    }
                     expanded.push(Change::ResyncRequired(
                         new_path.clone(),
-                        "directory_created_after_snapshot",
+                        "directory_contents_need_refresh",
                     ));
                 }
                 expanded.push(Change::Created(new_path));
@@ -737,7 +751,6 @@ fn expand_directory_changes(
                 group.rebase_directory_tree(&old_path, &new_path);
                 expanded.push(Change::Renamed(old_path, new_path));
             }
-            other => expanded.push(other),
         }
     }
     Ok(expanded)

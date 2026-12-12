@@ -9,14 +9,18 @@ path reconstruction, and a foreground change-monitor process for GUI clients.
 - Linux with Btrfs support
 - Linux fanotify support for the `watch` command
 - Rust and Cargo
-- No third-party Rust crates; Linux APIs are called through a small internal FFI
+- The core indexer has no third-party Rust dependencies and uses a small Linux
+  FFI layer.
+- The optional KRunner PoC service uses `rusqlite` and `serde_json`; its native
+  runner needs Qt 6, KF6Runner, CMake, and SQLite development headers.
 - Sufficient privileges for Btrfs tree-search ioctls; on this system, scanning
   required running with elevated privileges
 - For `watch`, permission to resolve fanotify file handles (typically
   `CAP_DAC_READ_SEARCH`)
 
-The program does not write to the filesystem. It opens the mount read-only and
-uses Btrfs search and look-up ioctls.
+The backend does not write to the indexed Btrfs filesystem. It opens mounts
+read-only and uses Btrfs search and look-up ioctls. The optional KRunner PoC
+service maintains its SQLite database separately under `/var/lib`.
 
 ## Build
 
@@ -25,10 +29,14 @@ uses Btrfs search and look-up ioctls.
 ./build.sh release
 ./build.sh debug
 ./build.sh clean           # Remove Cargo build artifacts
+./build.sh install         # Build release and install /usr/local/bin/cari
+./build.sh uninstall       # Remove /usr/local/bin/cari
 ```
 
-The executable is written to `target/release/btrfs-everything` or
-`target/debug/btrfs-everything`.
+The executable is written to `target/release/cari` or `target/debug/cari`.
+Installation is system-wide at `/usr/local/bin/cari`; the script uses `sudo`
+only to install or remove the binary. Run it as a regular user so Cargo does
+not create root-owned build artifacts.
 
 ## Source layout
 
@@ -48,32 +56,38 @@ The executable is written to `target/release/btrfs-everything` or
 ## Usage
 
 ```text
-btrfs-everything --list-mounts
-btrfs-everything <search-root> [search-substring] [--include-snapshots]
-btrfs-everything watch [<search-root>] [--config <file>] [--include-snapshots]
+cari --list-mounts
+cari <search-root> [search-substring] [--include-snapshots] [--verbose]
+cari watch [<search-root>] [--config <file>] [--include-snapshots] [--verbose]
 ```
 
 Examples:
 
 ```sh
-./target/release/btrfs-everything --list-mounts
-sudo ./target/release/btrfs-everything /
-sudo ./target/release/btrfs-everything /home documents
-sudo ./target/release/btrfs-everything /home --include-snapshots
-sudo ./target/release/btrfs-everything watch /home
-sudo ./target/release/btrfs-everything watch --config ~/.config/btrfs-everything/watch.conf
+./target/release/cari --list-mounts
+sudo ./target/release/cari /
+sudo ./target/release/cari /home documents
+sudo ./target/release/cari /home --include-snapshots
+sudo ./target/release/cari /home documents --verbose
+sudo ./target/release/cari watch /home
+sudo ./target/release/cari watch --config ~/.config/btrfs-everything/watch.conf
 ```
 
 - `--list-mounts` lists Btrfs mount paths visible in the process's current
   mount namespace, one path per line. A GUI can invoke this mode to discover
   candidate scan roots without elevated privileges.
-- A search root can be any existing directory. The program selects valid
-  Btrfs mount points equal to or below it, reports the selected mount points
-  to standard error before scanning, and searches each one. It exits with an
-  error if none are available. Parent mounts above the selected search root
-  are not scanned.
+- A search root can be any existing directory. The program selects the nearest
+  Btrfs mount containing it, if one exists, along with Btrfs mount points at or
+  below the search root. It filters results to the exact search root and exits
+  with an error if no relevant Btrfs mounts are available. For a root nested
+  inside a mount, metadata for the containing mount must still be scanned, even
+  though results are limited to the requested subtree. More distant ancestor
+  mounts are not scanned.
 - Without a search term, prints the first 25 indexed full paths.
 - A search term matches a case-insensitive substring of the full path.
+- Search results are printed without progress output by default. Pass
+  `--verbose` to show scan timings, mount diagnostics, and watcher setup
+  details on standard error. Fatal errors remain visible without this option.
 - Read-only subvolumes are skipped by default. Pass `--include-snapshots` to
   include them.
 - `watch` stays in the foreground for a GUI to supervise and writes JSON Lines
@@ -111,6 +125,12 @@ sudo ./target/release/btrfs-everything watch --config ~/.config/btrfs-everything
 - Paths are JSON strings. For a path that is not valid UTF-8, the record also
   includes a `*_bytes_hex` field with the original path bytes.
 
-Discovery, metadata-scan, path-reconstruction timings, and entry counts are
-written to standard error; search paths are written to standard output. Stop
-an in-progress search or watcher with Ctrl-C or SIGTERM.
+Search paths are written to standard output. In watch mode, protocol events
+remain on standard output; pass `--verbose` to show setup diagnostics on
+standard error. Stop an in-progress search or watcher with Ctrl-C or SIGTERM.
+
+## KRunner PoC
+
+A Plasma 6 KRunner runner and SQLite indexer-service prototype are under
+[plugins/](./plugins/). See [plugins/README.md](./plugins/README.md) for build
+and installation steps.

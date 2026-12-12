@@ -1,0 +1,14 @@
+{
+  "KPlugin": {
+    "Id": "btrfs-everything",
+    "Name": "Btrfs Everything",
+    "Description": "Search paths indexed from Btrfs filesystems",
+    "Icon": "system-search",
+    "Version": "0.1.0",
+    "License": "MIT",
+    "EnabledByDefault": true
+  },
+  "X-Plasma-Runner-Min-Letter-Count": 3,
+  "X-Plasma-Runner-Unique-Results": true,
+  "X-Plasma-Runner-Weak-Results": true
+}

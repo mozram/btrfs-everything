@@ -60,25 +60,29 @@ fn run_search(arguments: cli::SearchOptions) -> io::Result<()> {
     }
 
     let discovered_mounts = mounts::list_btrfs_mounts()?;
-    let candidates = mounts::mounts_at_or_below(&search_root, &discovered_mounts);
-    let valid_mounts: Vec<MountedRoot> = open_valid_mounts(&candidates)
+    let candidates = mounts::mounts_covering_or_below(&search_root, &discovered_mounts);
+    let valid_mounts: Vec<MountedRoot> = open_valid_mounts(&candidates, arguments.verbose)
         .into_iter()
-        .filter(|mount| mount.path.starts_with(&search_root))
+        .filter(|mount| {
+            mount.path.starts_with(&search_root) || search_root.starts_with(&mount.path)
+        })
         .collect();
     if valid_mounts.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "no valid Btrfs mount point at or below {}",
+                "no valid Btrfs mount point covering or below {}",
                 search_root.display()
             ),
         ));
     }
 
-    eprintln!("Search root: {}", search_root.display());
-    eprintln!("Using Btrfs mount point(s):");
-    for mount in &valid_mounts {
-        eprintln!("  {}", mount.path.display());
+    if arguments.verbose {
+        eprintln!("Search root: {}", search_root.display());
+        eprintln!("Using Btrfs mount point(s):");
+        for mount in &valid_mounts {
+            eprintln!("  {}", mount.path.display());
+        }
     }
 
     let mut total_entries = 0_usize;
@@ -87,43 +91,61 @@ fn run_search(arguments: cli::SearchOptions) -> io::Result<()> {
     let mut printed_default_paths = 0_usize;
     for mount in valid_mounts {
         let discovery_start = Instant::now();
+        if arguments.verbose {
+            eprintln!("Discovering subvolumes for {}", mount.path.display());
+        }
         let (root_refs, subvolumes) = btrfs::discover_subvolumes(
             mount.mount.as_raw_fd(),
             mount.tree_id,
             &mount.path,
             arguments.include_snapshots,
         )?;
-        eprintln!(
-            "  subvolume discovery for {}: {:.3} s ({} subvolumes; {} root references)",
-            mount.path.display(),
-            discovery_start.elapsed().as_secs_f64(),
-            subvolumes.len(),
-            root_refs.len()
-        );
+        if arguments.verbose {
+            eprintln!(
+                "  subvolume discovery for {}: {:.3} s ({} subvolumes; {} root references)",
+                mount.path.display(),
+                discovery_start.elapsed().as_secs_f64(),
+                subvolumes.len(),
+                root_refs.len()
+            );
+        }
 
         let scan_start = Instant::now();
+        if arguments.verbose {
+            eprintln!("Scanning Btrfs metadata for {}", mount.path.display());
+        }
         let entries = btrfs::scan_entries(mount.mount.as_raw_fd(), &subvolumes)?;
-        eprintln!(
-            "  metadata scan for {}: {:.3} s ({} entries)",
-            mount.path.display(),
-            scan_start.elapsed().as_secs_f64(),
-            entries.len()
-        );
+        if arguments.verbose {
+            eprintln!(
+                "  metadata scan for {}: {:.3} s ({} entries)",
+                mount.path.display(),
+                scan_start.elapsed().as_secs_f64(),
+                entries.len()
+            );
+        }
         total_entries = total_entries.saturating_add(entries.len());
 
         let index_start = Instant::now();
+        if arguments.verbose {
+            eprintln!("Reconstructing paths for {}", mount.path.display());
+        }
         let index = FileIndex::build(entries, &subvolumes)?;
-        eprintln!(
-            "  path reconstruction for {}: {:.3} s",
-            mount.path.display(),
-            index_start.elapsed().as_secs_f64()
-        );
+        if arguments.verbose {
+            eprintln!(
+                "  path reconstruction for {}: {:.3} s",
+                mount.path.display(),
+                index_start.elapsed().as_secs_f64()
+            );
+        }
 
         for path in index
             .entries
             .iter()
             .filter_map(|entry| entry.path.as_deref())
         {
+            if !path.starts_with(&search_root) {
+                continue;
+            }
             if !matches_query(path, arguments.search.as_deref()) {
                 continue;
             }
@@ -139,29 +161,33 @@ fn run_search(arguments: cli::SearchOptions) -> io::Result<()> {
         }
     }
 
-    if arguments.search.is_some() {
-        eprintln!("matching entries: {matches}");
+    if arguments.verbose {
+        if arguments.search.is_some() {
+            eprintln!("matching entries: {matches}");
+        }
+        eprintln!(
+            "total indexing time: {:.3} s; total indexed entries: {}",
+            total_start.elapsed().as_secs_f64(),
+            total_entries
+        );
     }
-    eprintln!(
-        "total indexing time: {:.3} s; total indexed entries: {}",
-        total_start.elapsed().as_secs_f64(),
-        total_entries
-    );
 
     Ok(())
 }
 
-fn open_valid_mounts(paths: &[PathBuf]) -> Vec<MountedRoot> {
+fn open_valid_mounts(paths: &[PathBuf], verbose: bool) -> Vec<MountedRoot> {
     let mut mounts = Vec::new();
     let mut seen = HashSet::new();
     for candidate in paths {
         let path = match std::fs::canonicalize(candidate) {
             Ok(path) => path,
             Err(error) => {
-                eprintln!(
-                    "Skipping unavailable Btrfs mount {}: {error}",
-                    candidate.display()
-                );
+                if verbose {
+                    eprintln!(
+                        "Skipping unavailable Btrfs mount {}: {error}",
+                        candidate.display()
+                    );
+                }
                 continue;
             }
         };
@@ -175,31 +201,39 @@ fn open_valid_mounts(paths: &[PathBuf]) -> Vec<MountedRoot> {
         {
             Ok(mount) => mount,
             Err(error) => {
-                eprintln!(
-                    "Skipping unavailable Btrfs mount {}: {error}",
-                    path.display()
-                );
+                if verbose {
+                    eprintln!(
+                        "Skipping unavailable Btrfs mount {}: {error}",
+                        path.display()
+                    );
+                }
                 continue;
             }
         };
         match mount.metadata() {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
-                eprintln!("Skipping non-directory Btrfs mount {}", path.display());
+                if verbose {
+                    eprintln!("Skipping non-directory Btrfs mount {}", path.display());
+                }
                 continue;
             }
             Err(error) => {
-                eprintln!(
-                    "Skipping unreadable Btrfs mount {}: {error}",
-                    path.display()
-                );
+                if verbose {
+                    eprintln!(
+                        "Skipping unreadable Btrfs mount {}: {error}",
+                        path.display()
+                    );
+                }
                 continue;
             }
         }
         let tree_id = match btrfs::mounted_tree_id(mount.as_raw_fd()) {
             Ok(tree_id) => tree_id,
             Err(error) => {
-                eprintln!("Skipping invalid Btrfs mount {}: {error}", path.display());
+                if verbose {
+                    eprintln!("Skipping invalid Btrfs mount {}: {error}", path.display());
+                }
                 continue;
             }
         };
@@ -236,16 +270,21 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
     let ignored_paths = config::resolve_ignore_paths(&search_root, &config.ignore_paths)?;
 
     let all_paths = mounts::list_btrfs_mounts()?;
-    let all_mounts = open_valid_mounts(&all_paths);
+    let all_mounts = open_valid_mounts(&all_paths, arguments.verbose);
+    let all_mount_paths: Vec<PathBuf> = all_mounts.iter().map(|mount| mount.path.clone()).collect();
+    let selected_mount_paths: HashSet<PathBuf> =
+        mounts::mounts_covering_or_below(&search_root, &all_mount_paths)
+            .into_iter()
+            .collect();
     let selected_mounts: Vec<&MountedRoot> = all_mounts
         .iter()
-        .filter(|mount| mount.path.starts_with(&search_root))
+        .filter(|mount| selected_mount_paths.contains(&mount.path))
         .collect();
     if selected_mounts.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "no valid Btrfs mount point at or below {}",
+                "no valid Btrfs mount point covering or below {}",
                 search_root.display()
             ),
         ));
@@ -260,7 +299,7 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
                 path: mount.path.clone(),
                 fd: mount.mount.as_raw_fd(),
             }),
-            Err(error) if mount.path.starts_with(&search_root) => {
+            Err(error) if selected_mount_paths.contains(&mount.path) => {
                 return Err(io::Error::new(
                     error.kind(),
                     format!(
@@ -269,15 +308,19 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
                     ),
                 ));
             }
-            Err(error) => eprintln!(
-                "Skipping Btrfs watch anchor {}: {error}",
-                mount.path.display()
-            ),
+            Err(error) => {
+                if arguments.verbose {
+                    eprintln!(
+                        "Skipping Btrfs watch anchor {}: {error}",
+                        mount.path.display()
+                    );
+                }
+            }
         }
     }
     let selected_anchors: Vec<watcher::Anchor> = anchors
         .iter()
-        .filter(|anchor| anchor.path.starts_with(&search_root))
+        .filter(|anchor| selected_mount_paths.contains(&anchor.path))
         .cloned()
         .collect();
     if selected_anchors.len() != selected_mounts.len() {
@@ -286,7 +329,8 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
         ));
     }
 
-    let mut watch_session = watcher::WatchSession::initialize(&anchors, &selected_anchors)?;
+    let mut watch_session =
+        watcher::WatchSession::initialize(&anchors, &selected_anchors, arguments.verbose)?;
     for mount in &selected_mounts {
         let fsid = selected_anchors
             .iter()
@@ -316,13 +360,16 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
         );
         let directories: Vec<PathBuf> = directories
             .into_iter()
+            .filter(|path| path.starts_with(&search_root) || search_root.starts_with(path))
             .filter(|path| !config::path_is_ignored(path, &ignored_paths))
             .collect();
         let marked = watch_session.add_directory_marks(&fsid, &directories)?;
-        eprintln!(
-            "directory-mark prepass for {}: marked {marked} directories",
-            mount.path.display()
-        );
+        if arguments.verbose {
+            eprintln!(
+                "directory-mark prepass for {}: marked {marked} directories",
+                mount.path.display()
+            );
+        }
     }
     let selected_paths: Vec<PathBuf> = selected_mounts
         .iter()
