@@ -9,18 +9,18 @@ path reconstruction, and a foreground change-monitor process for GUI clients.
 - Linux with Btrfs support
 - Linux fanotify support for the `watch` command
 - Rust and Cargo
-- The core indexer has no third-party Rust dependencies and uses a small Linux
-  FFI layer.
-- The optional KRunner PoC service uses `rusqlite` and `serde_json`; its native
-  runner needs Qt 6, KF6Runner, CMake, and SQLite development headers.
+- The backend uses Btrfs and fanotify Linux APIs. Its RAM cache uses `libc`
+  only for the pthread read/write lock and peer-credential socket interface.
+- The optional KRunner runner needs Qt 6 Core/Gui/Network, KF6Runner, and CMake.
 - Sufficient privileges for Btrfs tree-search ioctls; on this system, scanning
   required running with elevated privileges
 - For `watch`, permission to resolve fanotify file handles (typically
   `CAP_DAC_READ_SEARCH`)
 
 The backend does not write to the indexed Btrfs filesystem. It opens mounts
-read-only and uses Btrfs search and look-up ioctls. The optional KRunner PoC
-service maintains its SQLite database separately under `/var/lib`.
+read-only and uses Btrfs search and look-up ioctls. One-shot searches retain no
+cache after exit. `cari watch` builds a bounded RAM-only path cache and serves
+KRunner queries through a local Unix domain socket.
 
 ## Build
 
@@ -122,6 +122,14 @@ sudo ./target/release/cari watch --config ~/.config/btrfs-everything/watch.conf
   and keeps running. Queue overflow emits an error with `resync_required: true`.
   Ignore rules filter emitted events; a filesystem-wide mark can still queue
   ignored events internally.
+- `watch` also listens on `/run/cari/search.sock` (mode `0666`). Set
+  `CARI_SOCKET` to override the socket path. Clients send either
+  `<substring>\n` or `<limit>\t<substring>\n`; the server returns matching
+  full paths, one per line, then closes the connection. It uses `SO_PEERCRED`
+  and filesystem owner/group/other permission bits to filter results.
+- The watch cache uses an inode hash table and a shared `pthread_rwlock_t`.
+  Deleted entries are tombstoned and compacted; the cache exits with an error
+  if its accounted memory reaches 1 GiB.
 - Paths are JSON strings. For a path that is not valid UTF-8, the record also
   includes a `*_bytes_hex` field with the original path bytes.
 
@@ -131,6 +139,7 @@ standard error. Stop an in-progress search or watcher with Ctrl-C or SIGTERM.
 
 ## KRunner PoC
 
-A Plasma 6 KRunner runner and SQLite indexer-service prototype are under
-[plugins/](./plugins/). See [plugins/README.md](./plugins/README.md) for build
-and installation steps.
+A Plasma 6 KRunner runner under [plugins/](./plugins/) queries the live
+`cari watch` RAM cache over the Unix socket. It does not use a database and
+returns no results when the watcher is not running. See
+[plugins/README.md](./plugins/README.md) for build and installation steps.

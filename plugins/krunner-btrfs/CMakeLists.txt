@@ -13,10 +13,9 @@ include(KDECompilerSettings NO_POLICY_SCOPE)
 
 set(KDE_INSTALL_PLUGINDIR "${KDE_INSTALL_LIBDIR}/qt6/plugins")
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network)
 find_package(KF6CoreAddons REQUIRED)
 find_package(KF6Runner REQUIRED)
-find_package(SQLite3 REQUIRED)
 
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
@@ -35,5 +34,5 @@ target_link_libraries(krunner_btrfs_everything PRIVATE
     KF6::Runner
     Qt6::Core
     Qt6::Gui
-    SQLite3::SQLite3
+    Qt6::Network
 )

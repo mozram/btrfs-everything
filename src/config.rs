@@ -182,7 +182,7 @@ mod tests {
         let config = parse(include_str!("../examples/watch.conf")).unwrap();
         assert_eq!(
             config.watch_root,
-            Some(PathBuf::from("/home/mzramli/Documents"))
+            Some(PathBuf::from("/home/mzramli/Downloads"))
         );
         assert_eq!(config.ignore_paths.len(), 7);
     }

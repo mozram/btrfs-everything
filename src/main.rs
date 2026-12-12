@@ -5,6 +5,8 @@ mod index;
 mod linux;
 mod mounts;
 mod protocol;
+mod query_socket;
+mod ram_index;
 mod signals;
 mod watcher;
 
@@ -14,10 +16,13 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use index::{matches_query, FileIndex};
 use linux::{O_DIRECTORY, O_RDONLY};
+use query_socket::QueryServer;
+use ram_index::{RamIndex, SharedRamIndex};
 
 struct MountedRoot {
     path: PathBuf,
@@ -331,46 +336,25 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
 
     let mut watch_session =
         watcher::WatchSession::initialize(&anchors, &selected_anchors, arguments.verbose)?;
-    for mount in &selected_mounts {
-        let fsid = selected_anchors
-            .iter()
-            .find(|anchor| anchor.path == mount.path)
-            .map(|anchor| anchor.fsid)
-            .ok_or_else(|| io::Error::other("missing filesystem identity for selected mount"))?;
-        if !watch_session.requires_directory_marks(&fsid) {
-            continue;
-        }
-        let (_, subvolumes) = btrfs::discover_subvolumes(
-            mount.mount.as_raw_fd(),
-            mount.tree_id,
-            &mount.path,
-            arguments.include_snapshots,
-        )?;
-        let entries = btrfs::scan_entries_for_watch(mount.mount.as_raw_fd(), &subvolumes)?;
-        let index = FileIndex::build(entries, &subvolumes)?;
-        let mut directories: HashSet<PathBuf> = subvolumes
-            .iter()
-            .map(|subvolume| subvolume.prefix.clone())
-            .collect();
-        directories.extend(
-            index
-                .entries
-                .iter()
-                .filter_map(|entry| entry.is_directory.then(|| entry.path.clone()).flatten()),
-        );
-        let directories: Vec<PathBuf> = directories
-            .into_iter()
-            .filter(|path| path.starts_with(&search_root) || search_root.starts_with(path))
-            .filter(|path| !config::path_is_ignored(path, &ignored_paths))
-            .collect();
-        let marked = watch_session.add_directory_marks(&fsid, &directories)?;
-        if arguments.verbose {
-            eprintln!(
-                "directory-mark prepass for {}: marked {marked} directories",
-                mount.path.display()
-            );
-        }
+    let mut ram_index = RamIndex::new(search_root.clone());
+    populate_ram_index(
+        &mut ram_index,
+        &search_root,
+        &selected_mounts,
+        &selected_anchors,
+        arguments.include_snapshots,
+        &ignored_paths,
+        Some(&mut watch_session),
+        arguments.verbose,
+    )?;
+    ram_index.retain_search_root(&ignored_paths)?;
+    ram_index.discard_directory_flags();
+    let shared_index = Arc::new(SharedRamIndex::new(ram_index)?);
+    let query_server = QueryServer::start(Arc::clone(&shared_index))?;
+    if arguments.verbose {
+        eprintln!("KRunner query socket: {}", query_server.path().display());
     }
+
     let selected_paths: Vec<PathBuf> = selected_mounts
         .iter()
         .map(|mount| mount.path.clone())
@@ -387,31 +371,164 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
         Ok(events) => events,
         Err(error) => return report_watch_error(error),
     };
-    emit_changes(pending)?;
+    process_changes(
+        pending,
+        &shared_index,
+        &search_root,
+        &selected_mounts,
+        &selected_anchors,
+        arguments.include_snapshots,
+        &ignored_paths,
+        arguments.verbose,
+    )?;
 
     while !signals::requested() {
         match watch_session.wait_for_changes(&search_root, &ignored_paths) {
-            Ok(events) => emit_changes(events)?,
+            Ok(events) => process_changes(
+                events,
+                &shared_index,
+                &search_root,
+                &selected_mounts,
+                &selected_anchors,
+                arguments.include_snapshots,
+                &ignored_paths,
+                arguments.verbose,
+            )?,
             Err(error) => return report_watch_error(error),
         }
     }
     Ok(())
 }
 
-fn emit_changes(changes: Vec<watcher::Change>) -> io::Result<()> {
-    for change in changes {
-        match change {
-            watcher::Change::Created(path) => protocol::emit_created(&path)?,
-            watcher::Change::Deleted(path) => protocol::emit_deleted(&path)?,
-            watcher::Change::Renamed(old_path, new_path) => {
-                protocol::emit_renamed(&old_path, &new_path)?
-            }
-            watcher::Change::ResyncRequired(path, reason) => {
-                protocol::emit_resync_required(&path, reason)?
+#[allow(clippy::too_many_arguments)]
+fn populate_ram_index(
+    index: &mut RamIndex,
+    search_root: &std::path::Path,
+    selected_mounts: &[&MountedRoot],
+    selected_anchors: &[watcher::Anchor],
+    include_snapshots: bool,
+    ignored_paths: &[PathBuf],
+    mut watch_session: Option<&mut watcher::WatchSession>,
+    verbose: bool,
+) -> io::Result<()> {
+    for mount in selected_mounts {
+        let fsid = selected_anchors
+            .iter()
+            .find(|anchor| anchor.path == mount.path)
+            .map(|anchor| anchor.fsid)
+            .ok_or_else(|| io::Error::other("missing filesystem identity for selected mount"))?;
+        let needs_directory_marks = watch_session
+            .as_deref()
+            .is_some_and(|session| session.requires_directory_marks(&fsid));
+        if verbose {
+            eprintln!("Indexing Btrfs mount metadata for {}", mount.path.display());
+        }
+        let (_, subvolumes) = btrfs::discover_subvolumes(
+            mount.mount.as_raw_fd(),
+            mount.tree_id,
+            &mount.path,
+            include_snapshots,
+        )?;
+        let relevant_subvolumes: Vec<btrfs::Subvolume> = subvolumes
+            .into_iter()
+            .filter(|subvolume| {
+                subvolume.prefix.starts_with(search_root)
+                    || search_root.starts_with(&subvolume.prefix)
+            })
+            .collect();
+        let tree_ids: Vec<u64> = relevant_subvolumes
+            .iter()
+            .map(|subvolume| subvolume.tree_id)
+            .collect();
+        for subvolume in &relevant_subvolumes {
+            index.add_subvolume(subvolume.tree_id, &subvolume.prefix)?;
+        }
+        btrfs::scan_entries_into(
+            mount.mount.as_raw_fd(),
+            &relevant_subvolumes,
+            needs_directory_marks,
+            index,
+        )?;
+
+        if needs_directory_marks {
+            let directories = index
+                .directory_paths_for_trees(&tree_ids)?
+                .into_iter()
+                .filter(|path| !config::path_is_ignored(path, ignored_paths))
+                .collect::<Vec<_>>();
+            let marked = watch_session
+                .as_deref_mut()
+                .ok_or_else(|| io::Error::other("missing watch session during mark prepass"))?
+                .add_directory_marks(&fsid, &directories)?;
+            if verbose {
+                eprintln!(
+                    "directory-mark prepass for {}: marked {marked} directories",
+                    mount.path.display()
+                );
             }
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_changes(
+    changes: Vec<watcher::Change>,
+    shared_index: &Arc<SharedRamIndex>,
+    search_root: &std::path::Path,
+    selected_mounts: &[&MountedRoot],
+    selected_anchors: &[watcher::Anchor],
+    include_snapshots: bool,
+    ignored_paths: &[PathBuf],
+    verbose: bool,
+) -> io::Result<()> {
+    for change in changes {
+        let rebuild = {
+            let mut index = shared_index.write()?;
+            match &change {
+                watcher::Change::Created(path) => index.upsert_path(path)?,
+                watcher::Change::Deleted(path) => index.delete_path(path)?,
+                watcher::Change::Renamed(old_path, new_path) => {
+                    index.rename_path(old_path, new_path)?
+                }
+                watcher::Change::ResyncRequired(_, _) => true,
+            }
+        };
+        if rebuild {
+            if verbose {
+                eprintln!("Refreshing RAM path cache for {}", search_root.display());
+            }
+            let mut refreshed = RamIndex::new(search_root.to_path_buf());
+            populate_ram_index(
+                &mut refreshed,
+                search_root,
+                selected_mounts,
+                selected_anchors,
+                include_snapshots,
+                ignored_paths,
+                None,
+                verbose,
+            )?;
+            refreshed.retain_search_root(ignored_paths)?;
+            refreshed.discard_directory_flags();
+            *shared_index.write()? = refreshed;
+        }
+        emit_change(change)?;
+    }
+    Ok(())
+}
+
+fn emit_change(change: watcher::Change) -> io::Result<()> {
+    match change {
+        watcher::Change::Created(path) => protocol::emit_created(&path),
+        watcher::Change::Deleted(path) => protocol::emit_deleted(&path),
+        watcher::Change::Renamed(old_path, new_path) => {
+            protocol::emit_renamed(&old_path, &new_path)
+        }
+        watcher::Change::ResyncRequired(path, reason) => {
+            protocol::emit_resync_required(&path, reason)
+        }
+    }
 }
 
 fn report_watch_error(error: watcher::WatchError) -> io::Result<()> {

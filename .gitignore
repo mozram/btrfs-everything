@@ -1,5 +1,4 @@
 /target/
-/plugins/indexer-service/target/
 __pycache__/
 *.pyc
 
