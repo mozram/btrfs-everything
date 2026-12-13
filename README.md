@@ -1,8 +1,18 @@
-# Btrfs Everything
+# Cari
 
-A read-only Rust/Linux filesystem indexer that scans Btrfs metadata. The source
-is split into focused modules for CLI parsing, Btrfs metadata, mount discovery,
-path reconstruction, and a foreground change-monitor process for GUI clients.
+**Cari** (`cari`) is an initiative to replicate the instant file search
+experience of [voidtools Everything](https://www.voidtools.com/) on Linux,
+specifically for Btrfs filesystems. Built as a read-only Rust/Linux filesystem
+indexer, it scans Btrfs metadata directly.
+
+The binary serves two distinct purposes:
+1. **One-shot search** — fast metadata-based search similar to `find`.
+2. **Live watcher** — builds an in-memory RAM cache and monitors filesystem
+   changes in real time for instant lookups over a Unix domain socket (and
+   JSON Lines events on stdout).
+
+The watcher is designed to act as a backend for front-ends such as KRunner
+and GUI clients.
 
 ## Requirements
 
@@ -51,8 +61,9 @@ its watch root and ignore paths before enabling:
 sudoedit /etc/cari/watch.conf
 ```
 
-Installation preserves an existing config and reloads systemd. The unit is
-**not enabled or started** by installation. Enable it explicitly when ready:
+Installation first stops the service if it is currently active, preserves an
+existing config, and reloads systemd. It leaves an active service stopped and
+does not enable the unit. Start it explicitly when ready:
 
 ```sh
 sudo systemctl enable --now cari-watch.service
@@ -100,72 +111,95 @@ sudo ./target/release/cari /home documents
 sudo ./target/release/cari /home --include-snapshots
 sudo ./target/release/cari /home documents --verbose
 sudo ./target/release/cari watch /home
-sudo ./target/release/cari watch --config ~/.config/btrfs-everything/watch.conf
+sudo ./target/release/cari watch --config ~/.config/cari/watch.conf
 ```
 
-- `--list-mounts` lists Btrfs mount paths visible in the process's current
-  mount namespace, one path per line. A GUI can invoke this mode to discover
-  candidate scan roots without elevated privileges.
-- A search root can be any existing directory. The program selects the nearest
-  Btrfs mount containing it, if one exists, along with Btrfs mount points at or
-  below the search root. It filters results to the exact search root and exits
-  with an error if no relevant Btrfs mounts are available. For a root nested
-  inside a mount, metadata for the containing mount must still be scanned, even
-  though results are limited to the requested subtree. More distant ancestor
-  mounts are not scanned.
-- Without a search term, prints the first 25 indexed full paths.
-- A search term matches a case-insensitive substring of the full path.
-- Search results are printed without progress output by default. Pass
-  `--verbose` to show scan timings, mount diagnostics, and watcher setup
-  details on standard error. Fatal errors remain visible without this option.
-- Read-only subvolumes are skipped by default. Pass `--include-snapshots` to
-  include them.
-- `watch` stays in the foreground for a GUI to supervise and writes JSON Lines
-  to stdout. It emits a `watch_ready` control record followed by unignored
-  `created`, `deleted`, and `renamed` events. It does **not** emit
-  `snapshot_entry` records: seed the GUI database with the regular search
-  command. Start the watcher first, wait for `watch_ready`, buffer events while
-  loading the initial search results, then apply those events. The ready record
-  includes the protocol version, selected mounts, watcher anchors, ignored
-  folders, and whether correlated rename events are supported.
-- A watch config file uses `key = path` lines. Set one `watch_root` and any
-  number of `ignore` paths; relative ignores are relative to the watch root.
-  Ignore paths exclude that folder and all descendants from emitted events.
-  A positional root overrides `watch_root`. For example:
+### Mount discovery & search scope
 
-  ```text
-  watch_root = /home
-  ignore = .cache/google-chrome
-  ignore = .config/chromium/Default/Cache
-  ```
+- **`--list-mounts`**: Lists Btrfs mount paths visible in the current mount
+  namespace (one per line). A GUI can invoke this without elevated privileges
+  to discover candidate scan roots.
+- **Search root**: Can be any existing directory. `cari` selects the nearest
+  containing Btrfs mount (if one exists) along with any Btrfs mounts at or below
+  the search root, exiting with an error if no relevant Btrfs mounts are found.
+- **Subtree scoping**: Results are filtered to the exact search root. For a root
+  nested inside a mount, metadata for that containing mount is still scanned,
+  while more distant ancestor mounts are skipped.
 
-  Ignore paths apply to the effective root. See
-  [examples/watch.conf](./examples/watch.conf) for a browser-cache-oriented
+### Search behavior & flags
+
+- **Substring matching**: A search term matches a case-insensitive substring of
+  the full path. Without a search term, `cari` prints the first 25 indexed full
+  paths.
+- **Snapshots**: Read-only subvolumes are skipped by default; pass
+  `--include-snapshots` to include them.
+- **Output & signals**: Search paths are written to `stdout` without progress
+  output by default. Pass `--verbose` to print scan timings, mount diagnostics,
+  and watcher setup details to `stderr` (fatal errors are always shown). Stop an
+  in-progress search or watcher with `Ctrl-C` or `SIGTERM`.
+
+### Watch mode & GUI protocol
+
+- **Foreground JSON Lines**: `watch` stays in the foreground for GUI
+  supervision and writes JSON Lines to `stdout` (while `--verbose` diagnostics
+  go to `stderr`).
+- **Event stream**: Emits a `watch_ready` control record followed by unignored
+  `created`, `deleted`, and `renamed` events. `watch_ready` includes the
+  protocol version, selected mounts, watcher anchors, ignored folders, and
+  whether correlated rename events are supported.
+- **Seeding a GUI database**: `watch` does **not** emit `snapshot_entry`
+  records. Start the watcher first, wait for `watch_ready`, buffer incoming
+  events while loading initial results from the regular search command, then
+  apply those events.
+- **Non-UTF-8 paths**: Paths are serialized as JSON strings. If a path is not
+  valid UTF-8, the record also includes a `*_bytes_hex` field with the original
+  path bytes.
+
+### Watch configuration
+
+A watch config file uses `key = path` lines with one `watch_root` and any
+number of `ignore` paths (a positional root on the CLI overrides `watch_root`):
+
+```text
+watch_root = /home
+ignore = **/.git
+ignore = .cache/google-chrome
+ignore = .config/chromium/Default/Cache
+```
+
+- **Ignore scope**: Relative `ignore` paths are resolved against the effective
+  watch root. Matching directories and all descendants are excluded from the RAM
+  cache and emitted events.
+- **Glob syntax**: `*` and `?` match within a single path component; `**` as a
+  whole component matches zero or more directory components (e.g., `**/.git`
+  ignores Git metadata directories at any depth).
+- See [examples/watch.conf](./examples/watch.conf) for a browser-cache-oriented
   template.
-- The watcher groups mounts by Btrfs filesystem ID and first attempts one
-  filesystem-wide fanotify mark. If the kernel rejects it, it falls back to
-  read-only Btrfs inode metadata to identify directories and marks those
-  directories with fanotify. That fallback needs one mark per directory and
-  can increase startup time. A new directory event includes `resync_required`
-  so the GUI can reconcile its contents. If an event's parent handle has gone
-  stale, the watcher emits a rate-limited `resync_required` for the watch root
-  and keeps running. Queue overflow emits an error with `resync_required: true`.
-  Ignore rules filter emitted events; a filesystem-wide mark can still queue
-  ignored events internally.
-- `watch` also listens on `/run/cari/search.sock` (mode `0666`). Set
-  `CARI_SOCKET` to override the socket path. Clients send either
-  `<substring>\n` or `<limit>\t<substring>\n`; the server returns matching
-  full paths, one per line, then closes the connection. It uses `SO_PEERCRED`
-  and filesystem owner/group/other permission bits to filter results.
-- The watch cache uses an inode hash table and a shared `pthread_rwlock_t`.
-  Deleted entries are tombstoned and compacted; the cache exits with an error
-  if its accounted memory reaches 1 GiB.
-- Paths are JSON strings. For a path that is not valid UTF-8, the record also
-  includes a `*_bytes_hex` field with the original path bytes.
 
-Search paths are written to standard output. In watch mode, protocol events
-remain on standard output; pass `--verbose` to show setup diagnostics on
-standard error. Stop an in-progress search or watcher with Ctrl-C or SIGTERM.
+### Watcher internals (`fanotify`)
+
+- **Mark fallback**: Mounts are grouped by Btrfs filesystem ID. `watch` first
+  attempts a single filesystem-wide `fanotify` mark; if the kernel rejects it,
+  it falls back to reading Btrfs inode metadata to identify directories and
+  marks each directory individually (which can increase startup time).
+- **Resync & overflow**: A new directory event includes `resync_required` so
+  GUIs can reconcile its contents. Stale parent handles emit a rate-limited
+  `resync_required` for the watch root and keep running. Queue overflow emits an
+  error with `resync_required: true`.
+- **Ignore filtering**: Ignore rules filter emitted events, though a
+  filesystem-wide mark can still queue ignored events internally.
+
+### Live query socket & RAM cache
+
+- **Unix socket**: `watch` listens on `/run/cari/search.sock` (mode `0666`;
+  override with `CARI_SOCKET`). Clients send `<substring>\n` or
+  `<limit>\t<substring>\n`; the server returns matching full paths, one per
+  line, then closes the connection.
+- **Permission filtering**: Uses `SO_PEERCRED` and filesystem owner/group/other
+  permission bits to filter results per client.
+- **RAM cache**: Backed by an inode hash table and a shared `pthread_rwlock_t`.
+  Deleted entries are tombstoned and compacted; the watcher exits with an error
+  if accounted cache memory reaches 1 GiB.
 
 ## KRunner integration
 

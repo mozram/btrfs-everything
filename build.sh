@@ -35,6 +35,16 @@ case "$configuration" in
         exit 0
         ;;
     install)
+        if [ -e "$unit_path" ] || [ -L "$unit_path" ]; then
+            if ! command -v systemctl >/dev/null 2>&1; then
+                printf 'systemctl is required to safely update %s.\n' "$unit_name" >&2
+                exit 1
+            fi
+            if systemctl is-active --quiet "$unit_name"; then
+                run_as_root systemctl stop "$unit_name"
+                printf 'Stopped active %s before installing.\n' "$unit_name"
+            fi
+        fi
         cargo build --release --bin cari
         run_as_root install -D -m 0755 target/release/cari "$install_path"
         if [ -e "$config_path" ] || [ -L "$config_path" ]; then
