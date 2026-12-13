@@ -415,7 +415,7 @@ fn populate_ram_index(
     selected_mounts: &[&MountedRoot],
     selected_anchors: &[watcher::Anchor],
     include_snapshots: bool,
-    ignored_paths: &[PathBuf],
+    ignored_paths: &config::IgnoreRules,
     mut watch_session: Option<&mut watcher::WatchSession>,
     verbose: bool,
 ) -> io::Result<()> {
@@ -427,7 +427,7 @@ fn populate_ram_index(
             .ok_or_else(|| io::Error::other("missing filesystem identity for selected mount"))?;
         let needs_directory_marks = watch_session
             .as_deref()
-            .is_some_and(|session| session.requires_directory_marks(&fsid));
+            .is_some_and(|session| session.requires_directory_marks(&fsid, &mount.path));
         if verbose {
             eprintln!("Indexing Btrfs mount metadata for {}", mount.path.display());
         }
@@ -462,12 +462,12 @@ fn populate_ram_index(
             let directories = index
                 .directory_paths_for_trees(&tree_ids)?
                 .into_iter()
-                .filter(|path| !config::path_is_ignored(path, ignored_paths))
+                .filter(|path| !ignored_paths.is_ignored(path))
                 .collect::<Vec<_>>();
             let marked = watch_session
                 .as_deref_mut()
                 .ok_or_else(|| io::Error::other("missing watch session during mark prepass"))?
-                .add_directory_marks(&fsid, &directories)?;
+                .add_directory_marks(&fsid, &mount.path, &directories)?;
             if verbose {
                 eprintln!(
                     "directory-mark prepass for {}: marked {marked} directories",
@@ -487,24 +487,41 @@ fn process_changes(
     selected_mounts: &[&MountedRoot],
     selected_anchors: &[watcher::Anchor],
     include_snapshots: bool,
-    ignored_paths: &[PathBuf],
+    ignored_paths: &config::IgnoreRules,
     verbose: bool,
 ) -> io::Result<()> {
     for change in changes {
-        let rebuild = {
+        let rebuild_reason = {
             let mut index = shared_index.write()?;
             match &change {
-                watcher::Change::Created(path) => index.upsert_path(path)?,
-                watcher::Change::Deleted(path) => index.delete_path(path)?,
-                watcher::Change::Renamed(old_path, new_path) => {
-                    index.rename_path(old_path, new_path)?
+                watcher::Change::Created(path) => index
+                    .upsert_path(path)?
+                    .then(|| format!("created path has an unresolved parent: {}", path.display())),
+                watcher::Change::Deleted(path) => {
+                    index.delete_path(path)?;
+                    None
                 }
-                watcher::Change::ResyncRequired(_, _) => true,
+                watcher::Change::Renamed(old_path, new_path) => {
+                    index.rename_path(old_path, new_path)?.then(|| {
+                        format!(
+                            "rename could not be applied: {} -> {}",
+                            old_path.display(),
+                            new_path.display()
+                        )
+                    })
+                }
+                watcher::Change::ResyncRequired(path, reason) => Some(format!(
+                    "watcher requested resync ({reason}) at {}",
+                    path.display()
+                )),
             }
         };
-        if rebuild {
+        if let Some(reason) = rebuild_reason {
             if verbose {
-                eprintln!("Refreshing RAM path cache for {}", search_root.display());
+                eprintln!(
+                    "Refreshing RAM path cache for {}: {reason}",
+                    search_root.display()
+                );
             }
             let mut refreshed = RamIndex::new(search_root.to_path_buf());
             populate_ram_index(

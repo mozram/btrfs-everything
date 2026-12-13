@@ -2,12 +2,14 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::config::IgnoreRules;
+
 pub fn emit_watch_ready(
     search_root: &Path,
     mount_points: &[PathBuf],
     watch_anchors: &[PathBuf],
     rename_events_supported: bool,
-    ignored_paths: &[PathBuf],
+    ignored_paths: &IgnoreRules,
 ) -> io::Result<()> {
     let mut output = String::from("{\"type\":\"watch_ready\",\"protocol_version\":1");
     append_path(&mut output, "search_root", search_root, true);
@@ -32,7 +34,7 @@ pub fn emit_watch_ready(
     output.push_str(&format!(
         "],\"rename_events_supported\":{rename_events_supported},\"ignored_paths\":["
     ));
-    for (index, ignored_path) in ignored_paths.iter().enumerate() {
+    for (index, ignored_path) in ignored_paths.paths().enumerate() {
         if index != 0 {
             output.push(',');
         }

@@ -460,7 +460,9 @@ mod tests {
                 false,
             )
             .unwrap();
-        index.retain_search_root(&[]).unwrap();
+        index
+            .retain_search_root(&crate::config::IgnoreRules::default())
+            .unwrap();
         index.discard_directory_flags();
         index
     }
